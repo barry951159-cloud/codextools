@@ -1,0 +1,46 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Local credentials
+.env
+.env.*
+!.env.example
+credential-accounts*.txt*
+fivesim.json*
+auth.json*
+accounts.json*
+antigravity-accounts.json*
+api-proxy.key*
+api-proxy-keys.json*
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+push.sh
+
+release/
+debug/
+src-tauri/gen/
+src-tauri/proxyd/target/
+.dev-runtime/
+.codex-verification/
+npm/ctc-*/bin/
