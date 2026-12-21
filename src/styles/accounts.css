@@ -530,6 +530,10 @@ button.accountTokenExportButton {
   gap: 4px;
 }
 
+.accountRow > .usageMeter {
+  align-self: baseline;
+}
+
 .usageMeterHead,
 .usageMeterFoot {
   display: flex;
@@ -585,6 +589,11 @@ button.accountTokenExportButton {
   color: var(--danger);
 }
 
+.usageMeterFoot {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
 .usageMeterFoot span {
   color: var(--subtle);
   font: 650 0.62rem/1 var(--font-ui);
@@ -592,9 +601,8 @@ button.accountTokenExportButton {
 }
 
 .usageMeterFoot .usageMeterReset {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  text-wrap: balance;
   font-variant-numeric: tabular-nums;
 }
 

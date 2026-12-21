@@ -1,5 +1,6 @@
 import type { UsageWindow } from "../../types/app";
 import type { UiCopy } from "../accounts/types";
+import { formatResetValue } from "../accounts/accountPresentation";
 import { percent, remainingPercent, toProgressWidth } from "../../utils/usage";
 import { formatFullDate } from "../../utils/dateFormatting";
 import { formatResetShort, getAccountStatsCopy } from "./accountTokenStats";
@@ -46,7 +47,14 @@ export function UsageMeter({
       : remaining !== null && remaining < 15
         ? "warning"
         : "normal";
-  const reset = formatResetShort(window?.resetAt, locale);
+  const weekly = windowLabel === "1w";
+  // When only the 5h window is reported, oneWeek also contains that window.
+  const resetAt = weekly && window?.windowSeconds !== 7 * 24 * 60 * 60
+    ? null
+    : window?.resetAt;
+  const reset = weekly
+    ? formatResetValue(resetAt, locale, "")
+    : formatResetShort(resetAt, locale);
 
   return (
     <div
@@ -64,8 +72,8 @@ export function UsageMeter({
         <span
           className="usageMeterReset"
           title={
-            window?.resetAt
-              ? `${text.resetTime} · ${formatFullDate(window.resetAt, locale, text.emptyValue)}`
+            resetAt
+              ? `${text.resetTime} · ${formatFullDate(resetAt, locale, text.emptyValue)}`
               : undefined
           }
         >

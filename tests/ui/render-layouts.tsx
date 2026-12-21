@@ -113,12 +113,32 @@ const quotaValues = (html: string) =>
 const currentRow = accountHtml.split('aria-current="true"')[1].split("</article>")[0];
 assert.deepEqual(quotaValues(detailHtml), quotaValues(currentRow));
 assert.equal(quotaValues(detailHtml).length, 2);
-const quotaRows = (fiveHour: number, week: number) => render(
+const renderQuotaRow = (account: typeof accounts[number]) => render(
   <ClassicAccountsGrid
-    {...accountProps({ accounts: [fixtureAccount("quota", "quota@example.com", fiveHour, week)] })}
+    {...accountProps({ accounts: [account] })}
     tokenUsage={null}
     tokenUsageError={null}
   />,
+);
+const quotaRows = (fiveHour: number, week: number) =>
+  renderQuotaRow(fixtureAccount("quota", "quota@example.com", fiveHour, week));
+const resetAccount = fixtureAccount("reset", "reset@example.com", 21, 31);
+const usage = resetAccount.usage!;
+const clock = { hour: "2-digit", minute: "2-digit" } as const;
+const fiveHourTime = new Date(usage.fiveHour!.resetAt! * 1000).toLocaleTimeString(locale, clock);
+for (const resetAt of [usage.fiveHour!.resetAt!, usage.oneWeek!.resetAt!]) {
+  usage.oneWeek!.resetAt = resetAt;
+  const weeklyTime = new Date(resetAt * 1000).toLocaleString(locale, {
+    month: "2-digit", day: "2-digit", ...clock,
+  });
+  const row = renderQuotaRow(resetAccount);
+  assert.ok(row.includes(`>${fiveHourTime} 重置</span>`));
+  assert.ok(row.includes(`>${weeklyTime} 重置</span>`));
+}
+usage.oneWeek = usage.fiveHour;
+check(
+  "A 5-hour window mapped to the weekly quota shows 1w without a reset tooltip",
+  renderQuotaRow(resetAccount).includes('class="usageMeterReset">1w</span>'),
 );
 assert.deepEqual(quotaValues(quotaRows(21, 31)), [
   ["5 小时额度", "79%", "79%", "已用 21%"],
