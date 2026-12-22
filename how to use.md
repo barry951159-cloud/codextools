@@ -14,7 +14,9 @@
 
 - OAuth 登录导入
 - 在 Codex 的「添加账号」中选择「邮箱密码 + 2FA」，粘贴一行 `邮箱----密码----Base32密钥`，点击「登录并导入」。登录窗口会自动填写邮箱并点「继续」，自动输入并提交密码，再填写和提交本地生成的六位验证器动态码。等待授权时可点击「查看动态码」。
-- 在「添加账号」中选「批量导入」，选择多个已授权的 `auth.json`、`accounts.json`、文件夹或本工具导出的 ZIP 备份。可以分次追加，同名文件会分别编号。核对后点击「开始导入」。
+- 在「添加账号」中选「批量导入」，选择本工具导出的 ZIP，点击「开始导入」，无需解压。支持新旧版备份，也可同时选择多个 `auth.json`、`accounts.json` 或文件夹。可以分次追加，同名文件会分别编号。
+
+新版 ZIP 仅保存登录凭据和中转账号所需的服务地址、模型名与 API Key，不包含本机路径、全局设置、备注或用量。ZIP 未加密，请妥善保管。
 
 展开「5SIM 短信验证码」可查询本人已有订单。Windows 上输入新的 API Token 后，点击「保存密钥到本机」可加密保存或替换密钥。以后留空此栏即可使用本机配置，文件位于 `%LOCALAPPDATA%\com.carry.codex-tools\fivesim.json`。密码、2FA 密钥和 5SIM Token 不写入账号库。
 
@@ -77,7 +79,7 @@
 - Codex App/CLI 可以在反代面板点击“切到本机反代”，需要恢复时点击“恢复正常地址”
 - 如果 Codex App/CLI 通过 wrapper、app bind、CC Switch 或自定义 provider 指向这个 `Base URL`，运行中账号轮换在反代层完成，不需要关闭 Codex App/CLI
 - 负载均衡选择“逐个”时，带有稳定 session key 的同一会话会优先复用同一账号，额度或鉴权失败后再切到下一个账号
-- 选择“优先级”时，优先使用周额度最早重置的可用账号。未取得下次重置时间的账号排在后面。时间相同或都未知时，按账号列表顺序选择
+- 选择“优先级”时，优先使用周额度重置日期最早的可用账号。日期按本地时间计算，同日重置时采用“平均”模式。日期未知的账号排在后面，按列表顺序选择
 - `Cursor` 这类可能由服务端代发请求的客户端，不一定允许访问 `127.0.0.1` 或私网地址
 - 如果 Cursor 报 `ssrf_blocked`，请改用 `cloudflared` 暴露出来的公网地址，或使用远程 Linux 反代
 
@@ -134,8 +136,8 @@ npx @170-carry/ctc list --json
 | `ctc import ./auth.json --json` | 导入账号 JSON |
 | `ctc import ./accounts-dir --json` | 导入目录里的账号 JSON |
 | `ctc import --current --json` | 导入当前 `~/.codex/auth.json` |
-| `ctc export ./accounts.json --json` | 导出账号库 |
-| `ctc export --json` | 直接把账号库 JSON 输出到终端 |
+| `ctc export ./accounts.json --json` | 导出账号凭据和中转连接信息 |
+| `ctc export --json` | 将含明文凭据的 JSON 输出到终端 |
 | `ctc delete 1` | 删除第 1 个账号（交互确认，`--yes` 跳过） |
 | `ctc delete <id> --yes` | 按 `ctc list --json` 中的内部 id 删除账号并跳过确认 |
 | `ctc usage --cached --json` | 查看本地缓存用量 |

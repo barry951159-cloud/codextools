@@ -509,8 +509,8 @@
     "installPathLabel": "安装路径",
     "notDetected": "未检测到",
     "loadBalancePriority": "优先级",
-    "priorityDescription": "优先使用周额度最早重置的可用账号。没有下次重置时间的账号排在后面，时间相同或都未知时按列表顺序选择。同一会话可能切换账号。",
-    "accountOrderLabel": "账号顺序（周额度重置时间相同时生效）",
+    "priorityDescription": "优先使用周额度重置日期最早的可用账号。日期按本地时间计算，同日重置时采用“平均”模式。日期未知的账号排在后面，按列表顺序选择。同一会话可能切换账号。",
+    "accountOrderLabel": "账号顺序",
     "moveUp": "上移",
     "moveDown": "下移"
   },

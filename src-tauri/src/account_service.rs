@@ -1,7 +1,9 @@
 pub(crate) mod detection;
+mod export;
 pub(crate) mod relay_edit;
 pub(crate) mod reset_credit;
 pub(crate) mod warmup;
+pub(crate) use export::AccountExport;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
@@ -110,6 +112,7 @@ const FIVE_HOUR_WINDOW_MAX_SECS: i64 = 6 * 60 * 60;
 struct ImportCandidate {
     source: String,
     auth_json: serde_json::Value,
+    relay: Option<TestApiAccountConnectionInput>,
     label: Option<String>,
     usage: Option<UsageSnapshot>,
     plan_type: Option<String>,
@@ -126,9 +129,14 @@ struct PreparedImport {
     label: Option<String>,
 }
 
+enum BatchAccount {
+    Chatgpt(PreparedImport),
+    Relay(NormalizedApiAccountConnectionInput),
+}
+
 #[derive(Debug)]
 struct NormalizedApiAccountConnectionInput {
-    _label: String,
+    label: String,
     base_url: String,
     api_key: String,
     model_name: String,
@@ -177,55 +185,33 @@ pub(crate) async fn create_api_account_internal(
     state: &AppState,
     input: CreateApiAccountInput,
 ) -> Result<AccountSummary, String> {
-    let label = profile_files::normalize_relay_label(&input.label)?;
-    let base_url = profile_files::normalize_relay_base_url(&input.base_url)?;
-    let api_key = profile_files::normalize_relay_api_key(&input.api_key)?;
-    let model_name = profile_files::normalize_relay_model_name(&input.model_name)?;
+    let connection = normalize_api_account_connection_input(&TestApiAccountConnectionInput {
+        label: input.label,
+        base_url: input.base_url,
+        api_key: input.api_key,
+        model_name: input.model_name,
+    })?;
 
-    let (last_validated_at, balance_text, profile_last_validation_error) = if input.force_save {
-        (None, None, None)
+    let (last_validated_at, balance_text) = if input.force_save {
+        (None, None)
     } else {
-        let balance =
-            profile_files::validate_relay_target(&base_url, &api_key, &model_name).await?;
-        (Some(now_unix_seconds()), balance, None)
+        let balance = profile_files::validate_relay_target(
+            &connection.base_url,
+            &connection.api_key,
+            &connection.model_name,
+        )
+        .await?;
+        (Some(now_unix_seconds()), balance)
     };
+    let mut stored = new_relay_account(connection);
+    stored.balance_text = balance_text;
+    stored.profile_last_validated_at = last_validated_at;
 
     let current_account_key = current_auth_account_key();
     let current_variant_key = current_auth_variant_key();
     let summary = {
         let mut _guard = state.store_lock.lock().await;
         let mut store = load_store(app)?;
-        let now = now_unix_seconds();
-        let id = uuid::Uuid::new_v4().to_string();
-        let account_id = profile_files::relay_account_id(&id);
-        let mut stored = StoredAccount {
-            id: id.clone(),
-            label,
-            source_kind: AccountSourceKind::Relay,
-            principal_id: None,
-            email: None,
-            account_id,
-            plan_type: None,
-            auth_json: profile_files::build_api_auth_json(&api_key),
-            api_base_url: Some(base_url),
-            api_key: Some(api_key),
-            model_name: Some(model_name),
-            balance_text,
-            profile_auth_path: None,
-            profile_config_path: None,
-            profile_auth_ready: false,
-            profile_config_ready: false,
-            profile_integrity_error: None,
-            profile_last_validated_at: last_validated_at,
-            profile_last_validation_error,
-            added_at: now,
-            updated_at: now,
-            usage: None,
-            usage_error: None,
-            auth_refresh_blocked: false,
-            auth_refresh_error: None,
-            api_proxy_enabled: true,
-        };
         profile_files::sync_account_profile_in_store_path(
             &account_store_path_from_data_dir(&app_paths::app_data_dir(app)?),
             &mut stored,
@@ -241,6 +227,39 @@ pub(crate) async fn create_api_account_internal(
     };
 
     Ok(summary)
+}
+
+fn new_relay_account(connection: NormalizedApiAccountConnectionInput) -> StoredAccount {
+    let now = now_unix_seconds();
+    let id = uuid::Uuid::new_v4().to_string();
+    StoredAccount {
+        account_id: profile_files::relay_account_id(&id),
+        id,
+        label: connection.label,
+        source_kind: AccountSourceKind::Relay,
+        principal_id: None,
+        email: None,
+        plan_type: None,
+        auth_json: profile_files::build_api_auth_json(&connection.api_key),
+        api_base_url: Some(connection.base_url),
+        api_key: Some(connection.api_key),
+        model_name: Some(connection.model_name),
+        balance_text: None,
+        profile_auth_path: None,
+        profile_config_path: None,
+        profile_auth_ready: false,
+        profile_config_ready: false,
+        profile_integrity_error: None,
+        profile_last_validated_at: None,
+        profile_last_validation_error: None,
+        added_at: now,
+        updated_at: now,
+        usage: None,
+        usage_error: None,
+        auth_refresh_blocked: false,
+        auth_refresh_error: None,
+        api_proxy_enabled: true,
+    }
 }
 
 pub(crate) async fn test_api_account_connection_internal(
@@ -265,7 +284,7 @@ fn normalize_api_account_connection_input(
     input: &TestApiAccountConnectionInput,
 ) -> Result<NormalizedApiAccountConnectionInput, String> {
     Ok(NormalizedApiAccountConnectionInput {
-        _label: profile_files::normalize_relay_label(&input.label)?,
+        label: profile_files::normalize_relay_label(&input.label)?,
         base_url: profile_files::normalize_relay_base_url(&input.base_url)?,
         api_key: profile_files::normalize_relay_api_key(&input.api_key)?,
         model_name: profile_files::normalize_relay_model_name(&input.model_name)?,
@@ -364,7 +383,7 @@ pub(crate) async fn import_auth_json_accounts_into_store_path(
 
 async fn prepare_import_batch(
     items: Vec<AuthJsonImportInput>,
-) -> Result<(Vec<PreparedImport>, Vec<ImportAccountFailure>), String> {
+) -> Result<(Vec<BatchAccount>, Vec<ImportAccountFailure>), String> {
     if items.is_empty() {
         return Err("请至少提供一个 JSON 文件或 JSON 文本".to_string());
     }
@@ -400,7 +419,7 @@ async fn prepare_import_batch(
 
 fn save_import_batch(
     store_path: &Path,
-    prepared_imports: Vec<PreparedImport>,
+    prepared_imports: Vec<BatchAccount>,
     failures: Vec<ImportAccountFailure>,
 ) -> Result<ImportAccountsResult, String> {
     let total_count = prepared_imports.len() + failures.len();
@@ -422,13 +441,19 @@ fn save_import_batch(
         let mut touched_ids = HashSet::new();
 
         for prepared in prepared_imports {
-            let (summary, updated_existing) = upsert_prepared_import(
-                &mut store,
-                prepared,
-                current_account_key.as_deref(),
-                current_variant_key.as_deref(),
-            );
-            touched_ids.insert(summary.id);
+            let (id, updated_existing) = match prepared {
+                BatchAccount::Chatgpt(prepared) => {
+                    let (summary, updated) = upsert_prepared_import(
+                        &mut store,
+                        prepared,
+                        current_account_key.as_deref(),
+                        current_variant_key.as_deref(),
+                    );
+                    (summary.id, updated)
+                }
+                BatchAccount::Relay(connection) => upsert_relay_import(&mut store, connection),
+            };
+            touched_ids.insert(id);
             if updated_existing {
                 updated_count += 1;
             } else {
@@ -461,28 +486,32 @@ pub(crate) async fn export_accounts_zip_internal(
     state: &AppState,
     account_key: Option<String>,
 ) -> Result<Option<String>, String> {
-    let selected_account_key = account_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_string);
-    let export_payload = {
+    let accounts = {
         let _guard = state.store_lock.lock().await;
-        let mut store = load_store(app)?;
-        if let Some(account_key) = selected_account_key.as_ref() {
-            store
-                .accounts
-                .retain(|account| account.account_key() == *account_key);
-        }
-        serde_json::to_vec_pretty(&store).map_err(|error| format!("序列化账号列表失败: {error}"))?
+        load_store(app)?.accounts
     };
     let default_file_name = format!("codex-tools-accounts-{}.zip", now_unix_seconds());
 
     tauri::async_runtime::spawn_blocking(move || {
+        let export_payload = serialize_accounts_zip_payload(&accounts, account_key.as_deref())?;
+        drop(accounts);
         export_accounts_zip_sync(&default_file_name, &export_payload)
     })
     .await
     .map_err(|error| format!("导出账号列表失败: {error}"))?
+}
+
+fn serialize_accounts_zip_payload(
+    accounts: &[StoredAccount],
+    account_key: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let selected = account_key.map(str::trim).filter(|key| !key.is_empty());
+    let export = AccountExport::new(
+        accounts
+            .iter()
+            .filter(|account| selected.map_or(true, |key| account.account_key() == key)),
+    );
+    serde_json::to_vec_pretty(&export).map_err(|error| format!("序列化账号列表失败: {error}"))
 }
 
 pub(crate) async fn delete_accounts_internal(
@@ -1721,7 +1750,10 @@ async fn prepare_auth_json_import(
     })
 }
 
-async fn prepare_import_candidate(candidate: ImportCandidate) -> Result<PreparedImport, String> {
+async fn prepare_import_candidate(candidate: ImportCandidate) -> Result<BatchAccount, String> {
+    if let Some(input) = candidate.relay {
+        return normalize_api_account_connection_input(&input).map(BatchAccount::Relay);
+    }
     let ImportCandidate {
         auth_json,
         label,
@@ -1740,7 +1772,7 @@ async fn prepare_import_candidate(candidate: ImportCandidate) -> Result<Prepared
         .ok()
         .or(usage);
 
-    Ok(PreparedImport {
+    Ok(BatchAccount::Chatgpt(PreparedImport {
         principal_id: extracted.principal_id,
         auth_json,
         account_id: extracted.account_id,
@@ -1748,7 +1780,7 @@ async fn prepare_import_candidate(candidate: ImportCandidate) -> Result<Prepared
         plan_type: extracted.plan_type.or(plan_type),
         usage,
         label,
-    })
+    }))
 }
 
 fn ensure_import_has_refresh_token(auth_json: &serde_json::Value) -> Result<(), String> {
@@ -1923,6 +1955,25 @@ fn ensure_zip_extension(path: PathBuf) -> PathBuf {
     }
 }
 
+fn upsert_relay_import(
+    store: &mut AccountsStore,
+    connection: NormalizedApiAccountConnectionInput,
+) -> (String, bool) {
+    if let Some(existing) = store.accounts.iter().find(|account| {
+        matches!(account.source_kind, AccountSourceKind::Relay)
+            && account.api_base_url.as_ref() == Some(&connection.base_url)
+            && account.model_name.as_ref() == Some(&connection.model_name)
+            && account.api_key.as_ref() == Some(&connection.api_key)
+    }) {
+        return (existing.id.clone(), true);
+    }
+
+    let account = new_relay_account(connection);
+    let id = account.id.clone();
+    store.accounts.push(account);
+    (id, false)
+}
+
 fn upsert_prepared_import(
     store: &mut AccountsStore,
     prepared: PreparedImport,
@@ -1940,8 +1991,7 @@ fn upsert_prepared_import(
     } = prepared;
 
     let now = now_unix_seconds();
-    let resolved_label = normalize_custom_label(label)
-        .unwrap_or_else(|| fallback_account_label(email.as_deref(), &account_id));
+    let label = normalize_custom_label(label);
     let resolved_plan_type = resolve_usage_first_plan_type(usage.as_ref(), plan_type);
     let resolved_account_key = account_group_key(&principal_id, &account_id);
     let resolved_plan_key = normalize_plan_type_key(resolved_plan_type.as_deref());
@@ -1956,7 +2006,7 @@ fn upsert_prepared_import(
         apply_prepared_import_to_account(
             existing,
             principal_id.clone(),
-            resolved_label,
+            label,
             email,
             resolved_plan_type.clone(),
             auth_json,
@@ -1975,7 +2025,7 @@ fn upsert_prepared_import(
             apply_prepared_import_to_account(
                 existing,
                 principal_id.clone(),
-                resolved_label,
+                label,
                 email,
                 resolved_plan_type.clone(),
                 auth_json,
@@ -1990,7 +2040,7 @@ fn upsert_prepared_import(
 
         let stored = StoredAccount {
             id: uuid::Uuid::new_v4().to_string(),
-            label: resolved_label,
+            label: label.unwrap_or_else(|| fallback_account_label(email.as_deref(), &account_id)),
             source_kind: AccountSourceKind::Chatgpt,
             principal_id: Some(principal_id.clone()),
             email,
@@ -2022,7 +2072,7 @@ fn upsert_prepared_import(
     } else {
         let stored = StoredAccount {
             id: uuid::Uuid::new_v4().to_string(),
-            label: resolved_label,
+            label: label.unwrap_or_else(|| fallback_account_label(email.as_deref(), &account_id)),
             source_kind: AccountSourceKind::Chatgpt,
             principal_id: Some(principal_id),
             email,
@@ -2057,14 +2107,16 @@ fn upsert_prepared_import(
 fn apply_prepared_import_to_account(
     existing: &mut StoredAccount,
     principal_id: String,
-    label: String,
+    label: Option<String>,
     email: Option<String>,
     plan_type: Option<String>,
     auth_json: serde_json::Value,
     usage: Option<UsageSnapshot>,
     now: i64,
 ) {
-    existing.label = label;
+    if let Some(label) = label {
+        existing.label = label;
+    }
     existing.source_kind = AccountSourceKind::Chatgpt;
     existing.principal_id = Some(principal_id);
     existing.email = email;
@@ -2200,6 +2252,7 @@ fn expand_import_value(
                 vec![ImportCandidate {
                     source: item_source,
                     auth_json: normalize_imported_auth_json(item),
+                    relay: None,
                     label: normalize_custom_label(label_override.map(ToString::to_string)),
                     usage: None,
                     plan_type: None,
@@ -2214,6 +2267,7 @@ fn expand_import_value(
     Ok(vec![ImportCandidate {
         source: source.to_string(),
         auth_json: normalize_imported_auth_json(parsed),
+        relay: None,
         label: normalize_custom_label(label_override.map(ToString::to_string)),
         usage: None,
         plan_type: None,
@@ -2279,18 +2333,32 @@ fn import_stored_account_candidates(
         .get("accountId")
         .or_else(|| root.get("account_id"))
         .and_then(serde_json::Value::as_str);
+    let stored_label = normalize_custom_label(stored_label);
+    let source = describe_account_backup_source(
+        source,
+        stored_label.as_deref().or(email.as_deref()).or(account_id),
+    );
+    let label = normalize_custom_label(label_override.map(ToString::to_string)).or(stored_label);
+    let relay = (root.get("sourceKind").and_then(serde_json::Value::as_str) == Some("relay"))
+        .then(|| {
+            let field = |key: &str| root.get(key).and_then(serde_json::Value::as_str);
+            let model_name = field("modelName").unwrap_or_default();
+            TestApiAccountConnectionInput {
+                label: label.clone().unwrap_or_else(|| model_name.to_string()),
+                base_url: field("apiBaseUrl").unwrap_or_default().to_string(),
+                api_key: field("apiKey")
+                    .or_else(|| auth_json.get("OPENAI_API_KEY")?.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                model_name: model_name.to_string(),
+            }
+        });
 
     Ok(vec![ImportCandidate {
-        source: describe_account_backup_source(
-            source,
-            normalize_custom_label(stored_label.clone())
-                .as_deref()
-                .or(email.as_deref())
-                .or(account_id),
-        ),
+        source,
         auth_json: normalize_imported_auth_json(auth_json),
-        label: normalize_custom_label(label_override.map(ToString::to_string))
-            .or_else(|| normalize_custom_label(stored_label)),
+        relay,
+        label,
         usage,
         plan_type,
         email,
@@ -2826,14 +2894,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn expand_import_json_content_round_trips_exported_zip() {
-        let store = store_with_usage(100, 90, 25.0);
+    fn zipped_accounts(payload: &[u8]) -> Vec<u8> {
         let path = std::env::temp_dir().join(format!("accounts-{}.zip", uuid::Uuid::new_v4()));
-        super::write_accounts_zip_archive(&path, &serde_json::to_vec_pretty(&store).unwrap())
-            .unwrap();
+        super::write_accounts_zip_archive(&path, payload).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn expand_import_json_content_still_reads_legacy_zip() {
+        let store = store_with_usage(100, 90, 25.0);
+        let bytes = zipped_accounts(&serde_json::to_vec_pretty(&store).unwrap());
 
         for mime in ["application/zip", ""] {
             let content = format!("data:{mime};base64,{}", super::STANDARD.encode(&bytes));
@@ -2844,6 +2916,138 @@ mod tests {
             assert_eq!(candidates[0].auth_json, store.accounts[0].auth_json);
             assert_eq!(candidates[0].usage.as_ref().unwrap().fetched_at, 90);
         }
+    }
+
+    #[test]
+    fn single_account_zip_exports_only_authentication_fields() {
+        let mut store = store_with_usage(100, 90, 25.0);
+        let other = stored_chatgpt_account(
+            "other",
+            "user",
+            "other-account",
+            "other@example.com",
+            "pro",
+            json!({"tokens": {"access_token": "other-secret"}}),
+            100,
+        );
+        store.accounts.push(other);
+        let account = &mut store.accounts[0];
+        account.profile_auth_path = Some("C:/Users/local/auth.json".into());
+        account.profile_config_path = Some("C:/Users/local/config.toml".into());
+        account.auth_json = json!({
+            "auth_mode": "chatgpt",
+            "last_refresh": "2026-03-16T03:20:39Z",
+            "OPENAI_API_KEY": "unrelated-key",
+            "local_path": "C:/Users/local",
+            "tokens": {
+                "access_token": "access",
+                "id_token": "id",
+                "refresh_token": "refresh",
+                "account_id": "account-1",
+                "session_token": "browser-session",
+                "extra": {"path": "C:/Users/local"}
+            }
+        });
+        let key = account.account_key();
+        let payload = super::serialize_accounts_zip_payload(&store.accounts, Some(&key)).unwrap();
+        let expected_auth = json!({
+            "auth_mode": "chatgpt",
+            "last_refresh": "2026-03-16T03:20:39Z",
+            "tokens": {
+                "access_token": "access",
+                "id_token": "id",
+                "refresh_token": "refresh",
+                "account_id": "account-1"
+            }
+        });
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+            json!({"accounts": [{"sourceKind": "chatgpt", "authJson": expected_auth}]})
+        );
+        let content = format!(
+            "data:;base64,{}",
+            super::STANDARD.encode(zipped_accounts(&payload))
+        );
+        let candidates = expand_import_json_content(&content, "single.zip", None).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].auth_json, expected_auth);
+        assert!(candidates[0].usage.is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_import_restores_mixed_credentials_zip_and_reuses_local_profiles() {
+        let mut store = store_with_usage(100, 90, 25.0);
+        // 换行符让模拟令牌在构造请求头时失败，避免发起网络请求。
+        store.accounts[0].auth_json = json!({
+            "access_token": "offline\nfixture",
+            "id_token": "id",
+            "refresh_token": "refresh",
+            "private": "omit"
+        });
+        let relay = super::normalize_api_account_connection_input(&test_api_input(
+            "https://example.com/v1",
+            "relay-secret",
+            "gpt-test",
+        ))
+        .unwrap();
+        store.accounts.push(super::new_relay_account(relay));
+        let payload = super::serialize_accounts_zip_payload(&store.accounts, None).unwrap();
+        let exported: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            exported["accounts"][1],
+            json!({
+                "sourceKind": "relay",
+                "apiBaseUrl": "https://example.com/v1",
+                "modelName": "gpt-test",
+                "authJson": {"auth_mode": "apikey", "OPENAI_API_KEY": "relay-secret"}
+            })
+        );
+        let item = super::AuthJsonImportInput {
+            source: "mixed.zip".into(),
+            content: format!(
+                "data:application/zip;base64,{}",
+                super::STANDARD.encode(zipped_accounts(&payload))
+            ),
+            label: None,
+        };
+        let dir = std::env::temp_dir().join(format!("codex-import-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("accounts.json");
+        let mut target = AccountsStore::default();
+        target.settings.api_proxy_port = 12345;
+        super::save_store_to_path(&path, &target).unwrap();
+
+        let result = super::import_auth_json_accounts_into_store_path(&path, vec![item.clone()])
+            .await
+            .unwrap();
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+        assert_eq!(result.imported_count, 2);
+        let mut local = super::load_store_from_path(&path).unwrap();
+        local.accounts[0].label = "Local ChatGPT".into();
+        local.accounts[1].label = "Local Relay".into();
+        super::save_store_to_path(&path, &local).unwrap();
+        let result = super::import_auth_json_accounts_into_store_path(&path, vec![item])
+            .await
+            .unwrap();
+        assert_eq!(result.updated_count, 2);
+        let restored = super::load_store_from_path(&path).unwrap();
+        assert_eq!(restored.settings.api_proxy_port, 12345);
+        assert_eq!(restored.accounts.len(), 2);
+        assert_eq!(restored.accounts[0].account_id, "account-1");
+        assert_eq!(restored.accounts[0].label, "Local ChatGPT");
+        assert_eq!(restored.accounts[1].label, "Local Relay");
+        assert_eq!(
+            restored.accounts[0].auth_json["tokens"]["refresh_token"],
+            "refresh"
+        );
+        assert_eq!(restored.accounts[1].api_key.as_deref(), Some("relay-secret"));
+        assert_ne!(restored.accounts[1].id, store.accounts[1].id);
+        for account in &restored.accounts {
+            for path in [&account.profile_auth_path, &account.profile_config_path] {
+                let file = std::path::Path::new(path.as_deref().unwrap());
+                assert!(file.starts_with(&dir) && file.is_file());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

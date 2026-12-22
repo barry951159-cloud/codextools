@@ -7,12 +7,19 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
+use time::{Date, OffsetDateTime, UtcOffset};
 
 pub(crate) fn now_unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default()
+}
+
+pub(crate) fn local_date_at(timestamp: i64) -> Option<Date> {
+    let utc_date_time = OffsetDateTime::from_unix_timestamp(timestamp).ok()?;
+    let local_offset = UtcOffset::local_offset_at(utc_date_time).unwrap_or(UtcOffset::UTC);
+    Some(utc_date_time.to_offset(local_offset).date())
 }
 
 pub(crate) fn short_account(account_id: &str) -> String {

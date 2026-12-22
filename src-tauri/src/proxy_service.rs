@@ -5541,8 +5541,7 @@ fn order_proxy_candidates_for_request(
     current_sequential_account_key: Option<&str>,
 ) -> Vec<ProxyCandidate> {
     if matches!(load_balance.mode, ApiProxyLoadBalanceMode::Priority) {
-        priority::sort_candidates(&mut candidates, now_unix_seconds());
-        return candidates;
+        return priority::sort_candidates(candidates, now_unix_seconds());
     }
     candidates.sort_by(compare_proxy_candidates);
 
@@ -9463,6 +9462,45 @@ mod tests {
 
         assert!(summary.contains("上游 HTTP 502"));
         assert!(summary.contains("model gpt-6-luna is not enabled"));
+    }
+
+    #[test]
+    fn priority_uses_average_order_within_each_local_weekly_reset_date() {
+        let day = time::Date::from_calendar_date(2026, time::Month::July, 15).unwrap();
+        let offset = time::UtcOffset::local_offset_at(day.midnight().assume_utc()).unwrap();
+        let midnight = day.midnight().assume_offset(offset).unix_timestamp();
+        let now = midnight - 3600;
+        let account = |label, weekly, five_hour, plan, seconds| {
+            let mut candidate = proxy_candidate_with_plan(
+                label, label, Some(weekly), Some(five_hour), false, plan,
+            );
+            let usage = candidate.usage.as_mut().unwrap();
+            usage.one_week.as_mut().unwrap().reset_at = Some(midnight + seconds);
+            candidate
+        };
+        let candidates = vec![
+            account("next day", 0.0, 0.0, "free", 86_400),
+            account("morning", 70.0, 5.0, "team", 60),
+            account("evening", 10.0, 80.0, "team", 86_399),
+            account("more 5h left", 10.0, 20.0, "team", 86_399),
+            account("free", 90.0, 90.0, "free", 43_200),
+            account("exhausted", 100.0, 0.0, "free", -60),
+            proxy_candidate("unknown", "unknown", Some(0.0), Some(0.0), false),
+        ];
+
+        let ordered = super::priority::sort_candidates(candidates, now);
+        assert_eq!(
+            candidate_labels(&ordered),
+            vec![
+                "free",
+                "more 5h left",
+                "evening",
+                "morning",
+                "next day",
+                "unknown",
+                "exhausted",
+            ]
+        );
     }
 
     #[test]

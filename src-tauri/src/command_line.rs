@@ -95,7 +95,7 @@ enum CliCommand {
         #[arg(long)]
         label: Option<String>,
     },
-    /// Export stored accounts as JSON.
+    /// Export account credentials as JSON, without local settings or usage.
     Export {
         #[arg(value_name = "PATH")]
         output: Option<PathBuf>,
@@ -1030,17 +1030,16 @@ fn export_accounts(
     output: Option<&Path>,
     account_ref: Option<&str>,
 ) -> Result<CliExportResult, String> {
-    let mut store = store::load_store_from_path(store_path)?;
-    if let Some(account_ref) = account_ref {
+    let store = store::load_store_from_path(store_path)?;
+    let export = if let Some(account_ref) = account_ref {
         let summaries = account_summaries(&store);
         let selected = resolve_account_indices(&store, &summaries, Some(account_ref), false)?;
-        store.accounts = selected
-            .into_iter()
-            .filter_map(|index| store.accounts.get(index).cloned())
-            .collect();
-    }
-    let account_count = store.accounts.len();
-    let serialized = serde_json::to_string_pretty(&store)
+        account_service::AccountExport::new(selected.into_iter().map(|index| &store.accounts[index]))
+    } else {
+        account_service::AccountExport::new(store.accounts.iter())
+    };
+    let account_count = export.len();
+    let serialized = serde_json::to_string_pretty(&export)
         .map_err(|error| format!("序列化导出账号失败: {error}"))?;
 
     if let Some(output) = output {
@@ -1777,6 +1776,42 @@ mod tests {
         };
         store.settings.active_account_id = active_id.map(str::to_string);
         store
+    }
+
+    #[test]
+    fn export_account_omits_other_accounts_and_store_settings() {
+        let path = temp_store_path();
+        let out = path.with_file_name("export.json");
+        let mut selected = sample_account("local-id", "private-label", "acct");
+        selected.auth_json = json!({
+            "tokens": {"access_token": "access", "refresh_token": "refresh", "id_token": "id"},
+            "profileConfigPath": "C:/Users/local/config.toml"
+        });
+        let mut store = store_with_accounts(
+            vec![sample_account("other-id", "other", "other-acct"), selected],
+            Some("other-id"),
+        );
+        store.settings.api_proxy_api_key = Some("local-key".into());
+        store.settings.codex_launch_path = Some("C:/Users/local/app.exe".into());
+        store::save_store_to_path(&path, &store).unwrap();
+
+        let result = super::export_accounts(&path, Some(&out), Some("2")).unwrap();
+        assert_eq!(result.account_count, 1);
+        let payload: serde_json::Value = serde_json::from_slice(&fs::read(out).unwrap()).unwrap();
+        assert_eq!(
+            payload,
+            json!({"accounts": [{
+                "sourceKind": "chatgpt",
+                "authJson": {
+                    "auth_mode": "chatgpt",
+                    "tokens": {
+                        "account_id": "acct", "access_token": "access",
+                        "refresh_token": "refresh", "id_token": "id"
+                    }
+                }
+            }]})
+        );
+        cleanup_store(&path);
     }
 
     #[test]

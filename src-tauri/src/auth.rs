@@ -1087,7 +1087,7 @@ fn codex_auth_path() -> Result<PathBuf, String> {
     app_paths::codex_auth_path()
 }
 
-fn auth_token_object(auth_json: &Value) -> Option<&Map<String, Value>> {
+pub(crate) fn auth_token_object(auth_json: &Value) -> Option<&Map<String, Value>> {
     auth_json
         .get("tokens")
         .and_then(Value::as_object)
@@ -1123,7 +1123,7 @@ fn normalize_auth_json_for_codex(auth_json: Value) -> Value {
     Value::Object(normalized)
 }
 
-fn normalize_last_refresh_value(value: &Value) -> Option<String> {
+pub(crate) fn normalize_last_refresh_value(value: &Value) -> Option<String> {
     match value {
         Value::String(raw) => {
             let trimmed = raw.trim();

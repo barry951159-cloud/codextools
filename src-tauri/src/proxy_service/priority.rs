@@ -1,6 +1,8 @@
-//! Stable account-group priority, independent of sequential session affinity.
-use super::{ProxyCandidate, StoredAccount};
+use super::{compare_proxy_candidates, ProxyCandidate, StoredAccount};
+use crate::utils::local_date_at;
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use time::Date;
 
 pub(super) fn account_priorities(
     accounts: &mut [StoredAccount],
@@ -24,27 +26,42 @@ pub(super) fn account_priorities(
     priorities
 }
 
-pub(super) fn sort_candidates(candidates: &mut [ProxyCandidate], now: i64) {
-    let rank = |candidate: &ProxyCandidate| {
-        // 只上报 5h 窗口时，额度映射也会把它填入 one_week。
-        let weekly_reset = candidate
-            .usage
-            .as_ref()
-            .and_then(|usage| usage.one_week.as_ref())
-            .filter(|window| window.window_seconds == 7 * 24 * 60 * 60)
-            .and_then(|window| window.reset_at)
-            .filter(|reset| *reset > now);
-        (
-            candidate.auth_refresh_blocked || priority_quota_exhausted(candidate, now),
-            weekly_reset.unwrap_or(i64::MAX),
-            candidate.priority,
-        )
-    };
-    candidates.sort_by(|left, right| {
-        rank(left)
-            .cmp(&rank(right))
-            .then_with(|| left.account_key.cmp(&right.account_key))
+pub(super) fn sort_candidates(candidates: Vec<ProxyCandidate>, now: i64) -> Vec<ProxyCandidate> {
+    // 每个账号只换算一次本地日期，避免排序比较时重复查询时区。
+    let mut ranked: Vec<_> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let unavailable =
+                candidate.auth_refresh_blocked || priority_quota_exhausted(&candidate, now);
+            let date = weekly_reset_date(&candidate, now);
+            (unavailable, date, candidate)
+        })
+        .collect();
+    ranked.sort_unstable_by(|(a, left_date, left), (b, right_date, right)| {
+        a.cmp(b).then_with(|| match (left_date, right_date) {
+            (Some(l), Some(r)) => l.cmp(r).then_with(|| compare_proxy_candidates(left, right)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left
+                .priority
+                .cmp(&right.priority)
+                .then_with(|| left.account_key.cmp(&right.account_key)),
+        })
     });
+    ranked.into_iter().map(|(_, _, candidate)| candidate).collect()
+}
+
+fn weekly_reset_date(candidate: &ProxyCandidate, now: i64) -> Option<Date> {
+    // 只上报 5h 窗口时，额度映射也会把它填入 one_week。
+    candidate
+        .usage
+        .as_ref()?
+        .one_week
+        .as_ref()
+        .filter(|window| window.window_seconds == 7 * 24 * 60 * 60)
+        .and_then(|window| window.reset_at)
+        .filter(|reset| *reset > now)
+        .and_then(local_date_at)
 }
 
 fn priority_quota_exhausted(candidate: &ProxyCandidate, now: i64) -> bool {

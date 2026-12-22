@@ -509,8 +509,8 @@
     "installPathLabel": "Install path",
     "notDetected": "Not detected",
     "loadBalancePriority": "Priority",
-    "priorityDescription": "Use the available account whose weekly quota resets soonest. Accounts without an upcoming reset follow. List order breaks ties, including unknown reset times. Sessions may change accounts.",
-    "accountOrderLabel": "Account order for tied weekly resets",
+    "priorityDescription": "Prefer available accounts with the earliest weekly quota reset date. Use Average mode for accounts that reset on the same local day. Accounts with unknown reset dates come last, in list order. A session may switch accounts.",
+    "accountOrderLabel": "Account order",
     "moveUp": "Move up",
     "moveDown": "Move down"
   },

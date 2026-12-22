@@ -8,7 +8,6 @@ use tauri::{AppHandle, State};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportAccount {
-    pub label: String,
     pub credentials: credentials::Credentials,
 }
 
@@ -95,29 +94,12 @@ fn build_export_bundle(
         return Err("没有可导出的 Antigravity 账号".into());
     }
     let ts = crate::utils::now_unix_seconds();
-    let default_name = if selected.len() == 1 && account_id.is_some() {
-        let slug: String = selected[0]
-            .credentials
-            .id_token_email
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        format!("antigravity-{slug}-{ts}.json")
-    } else {
-        format!("antigravity-accounts-{ts}.json")
-    };
+    let default_name = format!("antigravity-accounts-{ts}.json");
     let bundle = ExportBundle {
         version: 1,
         accounts: selected
             .into_iter()
             .map(|a| ExportAccount {
-                label: a.label.clone(),
                 credentials: a.credentials.clone(),
             })
             .collect(),
@@ -217,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_export_bundle_and_preserves_labels() {
+    fn round_trips_credentials_only_and_omits_email_from_filename() {
         let mut data = store::Store::default();
         let id = data.upsert(sample_creds("a@example.com"), Some("Main".into()));
         data.upsert(sample_creds("b@example.com"), None);
@@ -227,14 +209,35 @@ mod tests {
         let serialized = serde_json::to_string_pretty(&all_bundle).unwrap();
         let entries = parse_import_entries(&serialized).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].0.as_deref(), Some("Main"));
+        assert!(entries.iter().all(|(label, _)| label.is_none()));
         assert_eq!(entries[0].1.id_token_email, "a@example.com");
         assert_eq!(entries[1].1.id_token_email, "b@example.com");
 
         let (single_bundle, single_name) = build_export_bundle(&data, Some(&id)).unwrap();
-        assert_eq!(single_bundle.accounts.len(), 1);
-        assert!(single_name.starts_with("antigravity-a-example-com-"));
-        assert!(single_name.ends_with(".json"));
+        assert_eq!(
+            serde_json::to_value(single_bundle).unwrap(),
+            serde_json::json!({
+                "version": 1,
+                "accounts": [{ "credentials": sample_creds("a@example.com") }]
+            })
+        );
+        let timestamp = single_name
+            .strip_prefix("antigravity-accounts-")
+            .unwrap()
+            .strip_suffix(".json")
+            .unwrap();
+        assert!(timestamp.parse::<i64>().is_ok());
+    }
+
+    #[test]
+    fn imports_labels_from_legacy_bundles() {
+        let legacy = serde_json::json!({
+            "version": 1,
+            "accounts": [{ "label": "Main", "credentials": sample_creds("a@example.com") }]
+        });
+        let entries = parse_import_entries(&legacy.to_string()).unwrap();
+        assert_eq!(entries[0].0.as_deref(), Some("Main"));
+        assert_eq!(entries[0].1.id_token_email, "a@example.com");
     }
 
     #[test]

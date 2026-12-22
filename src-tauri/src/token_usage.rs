@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 use time::UtcOffset;
 
 use crate::app_paths;
-use crate::utils::now_unix_seconds;
+use crate::utils::{local_date_at, now_unix_seconds};
 
 mod account_usage;
 #[cfg(test)]
@@ -2504,12 +2504,6 @@ fn previous_complete_date_range(today: Date) -> (Date, Date) {
         today - time::Duration::days(7),
         today - time::Duration::days(1),
     )
-}
-
-fn local_date_at(timestamp: i64) -> Option<Date> {
-    let utc_date_time = OffsetDateTime::from_unix_timestamp(timestamp).ok()?;
-    let local_offset = UtcOffset::local_offset_at(utc_date_time).unwrap_or(UtcOffset::UTC);
-    Some(utc_date_time.to_offset(local_offset).date())
 }
 
 fn heatmap_bucket_key_with_offset(
