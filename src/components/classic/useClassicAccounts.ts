@@ -4,10 +4,12 @@ import { useAccountsWorkspace } from "../../hooks/useAccountsWorkspace";
 import { useWarmupPreviews } from "../../hooks/useWarmupPreviews";
 import { getUiCopy } from "../accounts/accountCopy";
 import type { AccountsGridProps } from "../accounts/types";
-import type { AccountSummary, CodexTokenUsageSnapshot } from "../../types/app";
+import type { AccountSummary, AppSettings, CodexTokenUsageSnapshot, ModelWarning } from "../../types/app";
 import { indexAccountTokenUsage } from "./accountTokenStats";
 
 export type ClassicAccountsProps = AccountsGridProps & {
+  detection: AppSettings["modelDetection"];
+  detectionResults: AppSettings["modelDetectionResults"];
   tokenUsage: CodexTokenUsageSnapshot | null;
   tokenUsageError: string | null;
   leadingContent?: ReactNode;
@@ -18,6 +20,17 @@ export function useClassicAccounts(props: ClassicAccountsProps) {
   const workspace = useAccountsWorkspace(props);
   const warmupPreviews = useWarmupPreviews(workspace.rows);
   const text = getUiCopy(locale);
+  const warnings = useMemo(() => {
+    const byKey = new Map<string, ModelWarning>();
+    for (const account of props.accounts) {
+      const result = props.detectionResults?.[account.id];
+      if (result?.warning && result.model === props.detection.model &&
+          result.warning.probability * 100 >= props.detection.minConfidence) {
+        byKey.set(account.accountKey, result.warning);
+      }
+    }
+    return byKey;
+  }, [props.accounts, props.detection, props.detectionResults]);
   const tokenUsageByAccount = useMemo(
     () => indexAccountTokenUsage(props.tokenUsage),
     [props.tokenUsage],
@@ -79,6 +92,7 @@ export function useClassicAccounts(props: ClassicAccountsProps) {
     },
     tokenUsageByAccount,
     warmupPreviews,
+    warnings,
     editingAliasId,
     aliasDraft,
     setAliasDraft,

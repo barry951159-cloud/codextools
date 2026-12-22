@@ -520,6 +520,11 @@
     "subtitle": "Configure startup, tray usage display mode, and theme.",
     "languageSubtitle": "Choose the interface language.",
     "close": "Close settings",
+    "fastMode": {
+      "label": "Fast mode",
+      "description": "Reopen the Codex session after saving. Supported models may use more credits in Fast mode.",
+      "unbound": "Bind Codex to the local API proxy first."
+    },
     "launchAtStartup": {
       "label": "Launch at startup",
       "description": "Automatically start Codex Tools when you log in.",

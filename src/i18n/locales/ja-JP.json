@@ -520,6 +520,11 @@
     "subtitle": "起動設定、ステータスバー表示モード、テーマを設定できます。",
     "languageSubtitle": "表示言語を選択します。",
     "close": "設定を閉じる",
+    "fastMode": {
+      "label": "高速モード",
+      "description": "保存後、Codex のセッションを開き直してください。対応モデルの利用枠消費が増える場合があります。",
+      "unbound": "先に Codex をローカル API プロキシに接続してください。"
+    },
     "launchAtStartup": {
       "label": "起動時に開始",
       "description": "ログイン時に Codex Tools を自動起動します。",

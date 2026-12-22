@@ -858,6 +858,15 @@ async fn generate_account_svg(
 }
 
 #[tauri::command]
+async fn detect_account_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    account_service::detection::run(&app, state.inner(), Some(id)).await
+}
+
+#[tauri::command]
 async fn warmup_account(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2723,6 +2732,14 @@ async fn refresh_api_proxy_key(
 }
 
 #[tauri::command]
+async fn codex_fast_mode(
+    state: State<'_, AppState>,
+    enabled: Option<bool>,
+) -> Result<Option<bool>, String> {
+    proxy_service::codex_fast_mode_internal(state.inner(), enabled).await
+}
+
+#[tauri::command]
 async fn bind_codex_to_api_proxy(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -3003,6 +3020,7 @@ fn start_periodic_usage_refresh_loop(app: AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(PERIODIC_USAGE_REFRESH_INTERVAL_SECS)).await;
             let state = app.state::<AppState>();
+            account_service::detection::schedule(app.clone());
             log::info!("USAGE_REFRESH_SCHEDULE source=periodic-background action=request");
             match account_service::refresh_all_usage_coordinated(
                 &app,
@@ -3309,6 +3327,7 @@ pub fn run() {
             warmup_account,
             get_account_warmup_previews,
             generate_account_svg,
+            detect_account_model,
             use_reset_credit,
             get_codex_token_usage,
             get_codex_cost_analytics,
@@ -3374,6 +3393,7 @@ pub fn run() {
             start_api_proxy,
             stop_api_proxy,
             refresh_api_proxy_key,
+            codex_fast_mode,
             bind_codex_to_api_proxy,
             restore_codex_proxy_binding,
             list_api_proxy_keys,

@@ -1,3 +1,4 @@
+import { ModelWarningBadge } from "../accounts/ModelWarningBadge";
 import { PlanStamp } from "./PlanStamp";
 import { Switch } from "../ui/Switch";
 import { Button } from "../ui/Button";
@@ -106,6 +107,7 @@ export function ClassicAccountRow({
             >
               {account.label || accountAddress}
             </button>
+            <ModelWarningBadge workspace={workspace} accountKey={account.accountKey} />
           </span>
           <span className="accountStateLine">
             {preview?.svg && timing && (

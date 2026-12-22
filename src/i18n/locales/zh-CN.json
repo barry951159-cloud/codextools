@@ -520,6 +520,11 @@
     "subtitle": "可配置开机启动、状态栏显示模式和主题。",
     "languageSubtitle": "选择界面语言",
     "close": "关闭设置",
+    "fastMode": {
+      "label": "快速模式",
+      "description": "保存后重新打开 Codex 会话。支持快速模式的模型可能消耗更多额度。",
+      "unbound": "请先将 Codex 绑定到本机 API 反代。"
+    },
     "launchAtStartup": {
       "label": "开机启动",
       "description": "启用后会在系统登录时自动启动 Codex Tools。",

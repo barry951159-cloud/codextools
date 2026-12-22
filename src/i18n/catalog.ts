@@ -542,6 +542,11 @@ export type MessageCatalog = {
     subtitle: string;
     languageSubtitle: string;
     close: string;
+    fastMode: {
+      label: string;
+      description: string;
+      unbound: string;
+    };
     launchAtStartup: {
       label: string;
       description: string;

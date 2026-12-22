@@ -97,8 +97,13 @@ impl AccountsStore {
         self.settings
             .auto_account_warmup_account_ids
             .retain(|id| !ids.contains(id));
+        self.settings
+            .model_detection
+            .account_ids
+            .retain(|id| !ids.contains(id));
         for id in ids {
             self.settings.account_warmup_attempts.remove(id);
+            self.settings.model_detection_results.remove(id);
         }
         Ok(removed_keys)
     }
@@ -781,6 +786,8 @@ pub(crate) struct AppSettings {
     pub(crate) auto_account_warmup_account_ids: Vec<String>,
     #[serde(default)]
     pub(crate) account_warmup_attempts: HashMap<String, AccountWarmupAttempt>,
+    pub(crate) model_detection: ModelDetectionSettings,
+    pub(crate) model_detection_results: HashMap<String, ModelDetectionResult>,
     #[serde(default)]
     pub(crate) codex_analytics_weekly_budget_usd: Option<f64>,
     #[serde(default)]
@@ -829,6 +836,8 @@ impl Default for AppSettings {
             auto_account_warmup_end_minute: 1320,
             auto_account_warmup_account_ids: Vec::new(),
             account_warmup_attempts: HashMap::new(),
+            model_detection: ModelDetectionSettings::default(),
+            model_detection_results: HashMap::new(),
             codex_analytics_weekly_budget_usd: None,
             api_proxy_sequential_account_key: None,
             remote_servers: Vec::new(),
@@ -869,6 +878,7 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) account_order: Option<Vec<String>>,
     pub(crate) api_proxy_sequential_five_hour_limit_percent: Option<f64>,
     pub(crate) api_proxy_disabled_models: Option<Vec<String>>,
+    pub(crate) model_detection: Option<ModelDetectionSettings>,
     pub(crate) auto_account_warmup_enabled: Option<bool>,
     pub(crate) auto_account_warmup_schedule_enabled: Option<bool>,
     pub(crate) auto_account_warmup_start_minute: Option<u16>,
@@ -878,6 +888,48 @@ pub(crate) struct AppSettingsPatch {
     pub(crate) remote_servers: Option<Vec<RemoteServerConfig>>,
     pub(crate) locale: Option<AppLocale>,
     pub(crate) skipped_update_version: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct ModelDetectionSettings {
+    pub(crate) enabled: bool,
+    pub(crate) interval_hours: u16,
+    pub(crate) model: String,
+    pub(crate) min_confidence: u8,
+    pub(crate) account_ids: Vec<String>,
+}
+
+impl Default for ModelDetectionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_hours: 24,
+            model: "gpt-6.2-sol".into(),
+            min_confidence: 90,
+            account_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelDetectionResult {
+    pub(crate) model: String,
+    pub(crate) checked_at: i64,
+    pub(crate) status: String,
+    pub(crate) candidate: Option<String>,
+    pub(crate) probability: Option<f64>,
+    // An inconclusive check must not overwrite the last credible warning.
+    pub(crate) warning: Option<ModelWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelWarning {
+    pub(crate) checked_at: i64,
+    pub(crate) candidate: String,
+    pub(crate) probability: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

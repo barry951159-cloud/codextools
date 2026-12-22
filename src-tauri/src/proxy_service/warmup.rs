@@ -1,4 +1,4 @@
-//! Bounded, non-retrying account warm-up transport.
+//! Bounded, non-retrying single-account requests for warm-up and model checks.
 use super::*;
 
 pub(crate) const ACCOUNT_SVG_MODEL: &str = "gpt-6.2-sol";
@@ -72,14 +72,39 @@ pub(crate) async fn send_account_warmup_request(
     auth_json: &Value,
     generate_svg: bool,
 ) -> Result<Option<String>, String> {
-    let auth = extract_auth(auth_json)?;
     let payload = if generate_svg {
         account_warmup_payload(ACCOUNT_SVG_MODEL, ACCOUNT_SVG_PROMPT, "medium")?
     } else {
         minimal_account_warmup_payload()?
     };
-    let payload = payload_for_upstream(&payload);
     let client = warmup_client(generate_svg)?;
+    let request = account_request(&client, auth_json, &payload)?;
+    send_warmup_request(request, generate_svg).await
+}
+
+// Pin each challenge to the selected account. Pool fallback would misattribute a fingerprint.
+pub(crate) async fn send_model_challenge(
+    client: &reqwest::Client,
+    auth_json: &Value,
+    model: &str,
+    prompt: &str,
+) -> Result<reqwest::Response, String> {
+    let (payload, _) = normalize_openai_responses_request(json!({
+        "model": model, "input": prompt, "stream": true, "store": false,
+        "reasoning": { "effort": "low" }
+    }))?;
+    account_request(client, auth_json, &payload)?
+        .send()
+        .await
+        .map_err(|error| warmup_request_error("发送", error))
+}
+
+fn account_request(
+    client: &reqwest::Client,
+    auth_json: &Value,
+    payload: &Value,
+) -> Result<reqwest::RequestBuilder, String> {
+    let auth = extract_auth(auth_json)?;
     let url = format!(
         "{}/responses",
         resolve_codex_upstream_base_url().trim_end_matches('/')
@@ -95,10 +120,10 @@ pub(crate) async fn send_account_warmup_request(
         .header("Originator", "codex_cli_rs")
         .header("Version", identity.version.as_str())
         .header("session-id", uuid::Uuid::new_v4().to_string());
-    if payload_uses_responses_lite(&payload) {
+    if payload_uses_responses_lite(payload) {
         request = request.header(RESPONSES_LITE_HEADER, "true");
     }
-    send_warmup_request(request.json(&payload), generate_svg).await
+    Ok(request.json(&payload_for_upstream(payload)))
 }
 
 async fn send_warmup_request(

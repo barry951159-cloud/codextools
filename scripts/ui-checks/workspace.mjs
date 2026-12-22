@@ -19,8 +19,8 @@ export async function checkWorkspace({ page, check, snap, baseUrl }) {
   check("Proxy no longer uses tab panels", await page.locator('[role="tabpanel"]').count() === 0);
   await snap("proxy");
   await navigate(3, ".settingsPage");
-  check("All five settings groups remain mounted without layout selection",
-    await page.locator(".classicSettingsGroup").count() === 5 &&
+  check("All six settings groups remain mounted without layout selection",
+    await page.locator(".classicSettingsGroup").count() === 6 &&
     await page.locator(".layoutPicker").count() === 0);
   await page.locator(".topActions button").first().click();
   check("Theme toggle retains dark appearance", await page.locator("html").getAttribute("data-theme") === "dark");

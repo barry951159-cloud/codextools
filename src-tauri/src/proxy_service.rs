@@ -16,7 +16,9 @@ mod responses_stream_tests;
 mod warmup;
 #[cfg(test)]
 use warmup::minimal_account_warmup_payload;
-pub(crate) use warmup::{send_account_warmup_request, send_relay_svg_request, ACCOUNT_SVG_MODEL};
+pub(crate) use warmup::{
+    send_account_warmup_request, send_model_challenge, send_relay_svg_request, ACCOUNT_SVG_MODEL,
+};
 #[path = "proxy_service/chat_stream.rs"]
 mod chat_stream;
 use chat_stream::{translate_sse_event_to_chat_chunk, unterminated_stream_error};
@@ -45,7 +47,7 @@ mod agy;
 pub(crate) use agy::warmup as warmup_agy;
 #[cfg(feature = "desktop")]
 pub(crate) use codex_binding::{
-    bind_codex_to_api_proxy_internal, sync_bound_codex_catalog_internal,
+    bind_codex_to_api_proxy_internal, codex_fast_mode_internal, sync_bound_codex_catalog_internal,
 };
 #[path = "proxy_service/image_transport.rs"]
 mod image_transport;

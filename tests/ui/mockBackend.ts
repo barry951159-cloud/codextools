@@ -48,6 +48,7 @@ export function installPreviewBackend() {
   const claudeCommand = createClaudeMockBackend();
   const antigravityCommand = createAntigravityMockBackend();
   const commands: string[] = [];
+  let fastMode = false;
   let finishLogin: (outcome: "cancel" | "failed" | "added" | "updated" | "partial") => void;
   let savedToken = false;
   let savedCredentialConfig = "";
@@ -214,6 +215,11 @@ export function installPreviewBackend() {
         return analytics;
       }
       if (command === "get_api_proxy_status" || command === "bind_codex_to_api_proxy") return proxyStatus;
+      if (command === "codex_fast_mode") {
+        if (!proxyStatus.codexProxyBound) return null;
+        if (typeof payload?.enabled === "boolean") fastMode = payload.enabled;
+        return fastMode;
+      }
       if (command === "get_cloudflared_status")
         return DEFAULT_CLOUDFLARED_STATUS;
       if (command === "get_api_proxy_supported_models")
@@ -304,6 +310,20 @@ export function installPreviewBackend() {
       }
       if (command === "warmup_account")
         return { id: payload?.id, status: "alreadyActive", accounts };
+      if (command === "detect_account_model") {
+        const id = String(payload?.id);
+        const { model } = settings.modelDetection;
+        const sample = { checkedAt: now, candidate: "gpt-6-luna", probability: 0.99 };
+        const matched = model === sample.candidate;
+        await emit("model-detection-running", id);
+        settings.modelDetectionResults = {
+          ...settings.modelDetectionResults,
+          [id]: { ...sample, model, status: matched ? "matched" : "suspected", warning: matched ? null : sample },
+        };
+        await emit("model-detection-running", "");
+        await emit("model-detection-results", settings.modelDetectionResults);
+        return null;
+      }
       if (command === "get_account_warmup_previews")
         return Object.fromEntries(previews);
       if (command === "generate_account_svg") {
@@ -319,13 +339,14 @@ export function installPreviewBackend() {
         await emit("account-warmup-preview", [account.accountKey, preview]);
         return true;
       }
-      if (command === "delete_account") {
-        accounts = accounts.filter((a) => a.id !== payload?.id);
-        return null;
-      }
-      if (command === "delete_accounts") {
-        const removed = new Set(payload?.ids as string[]);
+      if (command === "delete_account" || command === "delete_accounts") {
+        const removed = new Set(command === "delete_account" ? [String(payload?.id)] : payload?.ids as string[]);
         accounts = accounts.filter(account => !removed.has(account.id));
+        settings.modelDetection = {
+          ...settings.modelDetection,
+          accountIds: settings.modelDetection.accountIds.filter(id => !removed.has(id)),
+        };
+        for (const id of removed) delete settings.modelDetectionResults[id];
         return null;
       }
       if (command === "export_accounts_zip") return "/preview/accounts.zip";

@@ -117,6 +117,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   accountOrder: [],
   apiProxySequentialFiveHourLimitPercent: 80,
   apiProxyDisabledModels: [],
+  modelDetection: {
+    enabled: false,
+    intervalHours: 24,
+    model: "gpt-6.2-sol",
+    minConfidence: 90,
+    accountIds: [],
+  },
+  modelDetectionResults: {},
   autoAccountWarmupEnabled: false,
   autoAccountWarmupScheduleEnabled: false,
   autoAccountWarmupStartMinute: 360,
@@ -365,6 +373,7 @@ export function useCodexController(
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [detectingAccountId, setDetectingAccountId] = useState("");
   const [installedEditorApps, setInstalledEditorApps] = useState<
     InstalledEditorApp[]
   >([]);
@@ -557,6 +566,27 @@ export function useCodexController(
     setSettings(data);
     setSettingsLoaded(true);
   }, []);
+
+  useEffect(() => {
+    const running = listen<string>("model-detection-running", (event) =>
+      setDetectingAccountId(event.payload),
+    );
+    const results = listen<AppSettings["modelDetectionResults"]>("model-detection-results", (event) => {
+      settingsRef.current = { ...settingsRef.current, modelDetectionResults: event.payload };
+      setSettings((current) => ({ ...current, modelDetectionResults: event.payload }));
+    });
+    return () => {
+      for (const listener of [running, results]) void listener.then((stop) => stop()).catch(() => {});
+    };
+  }, []);
+
+  const detectAccountModel = async (id: string) => {
+    try {
+      await projectCommands.current.invoke("detect_account_model", { id });
+    } catch (error) {
+      setNotice({ type: "error", message: localizeError(String(error)) });
+    }
+  };
 
   const onRecoverLocalProjects = useCallback(async () => {
     try {
@@ -3055,9 +3085,16 @@ export function useCodexController(
         const removed = new Set(ids);
         setAccounts(prev => prev.filter(item => !removed.has(item.id)));
         const settings = settingsRef.current;
+        const modelDetectionResults = { ...settings.modelDetectionResults };
+        for (const id of removed) delete modelDetectionResults[id];
         settingsRef.current = {
           ...settings,
           autoAccountWarmupAccountIds: settings.autoAccountWarmupAccountIds.filter(id => !removed.has(id)),
+          modelDetection: {
+            ...settings.modelDetection,
+            accountIds: settings.modelDetection.accountIds.filter(id => !removed.has(id)),
+          },
+          modelDetectionResults,
         };
         setSettings(settingsRef.current);
         void remoteProxyAutoRedeployRef.current();
@@ -3383,6 +3420,8 @@ export function useCodexController(
     settings,
     settingsLoaded,
     savingSettings,
+    detectingAccountId,
+    detectAccountModel,
     installedEditorApps,
     hasOpencodeDesktopApp,
     apiProxySupportedModels,

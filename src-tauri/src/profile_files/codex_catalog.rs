@@ -7,15 +7,18 @@ pub(super) fn catalog_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name(CATALOG_FILE_NAME)
 }
 
-pub(super) fn remove_managed_catalog(document: &mut DocumentMut) {
-    let managed = document
+fn has_managed_catalog(document: &DocumentMut) -> bool {
+    document
         .get("model_catalog_json")
         .and_then(toml_edit::Item::as_str)
         .is_some_and(|path| {
             // Handle profiles copied between Windows and Unix too.
             path.rsplit(['/', '\\']).next() == Some(CATALOG_FILE_NAME)
-        });
-    if managed {
+        })
+}
+
+pub(super) fn remove_managed_catalog(document: &mut DocumentMut) {
+    if has_managed_catalog(document) {
         document.remove("model_catalog_json");
     }
 }
@@ -46,18 +49,22 @@ pub(super) fn record_bound_base_url(metadata_path: &Path, base_url: &str) -> Res
 /// Return credentials only for an existing Tools-managed binding. A normal
 /// account switch or a manually edited provider must not be taken over.
 pub(crate) fn bound_proxy_key() -> Result<Option<String>, String> {
-    bound_proxy_key_in_paths(
+    Ok(bound_proxy_config()?.map(|(key, _)| key))
+}
+
+pub(crate) fn bound_proxy_config() -> Result<Option<(String, DocumentMut)>, String> {
+    bound_proxy_config_in_paths(
         &current_codex_config_path()?,
         &app_paths::codex_auth_path()?,
         &codex_proxy_backup_metadata_path()?,
     )
 }
 
-fn bound_proxy_key_in_paths(
+fn bound_proxy_config_in_paths(
     config_path: &Path,
     auth_path: &Path,
     metadata_path: &Path,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, DocumentMut)>, String> {
     let Some(metadata) = read_optional_text(metadata_path)? else {
         return Ok(None);
     };
@@ -69,7 +76,12 @@ fn bound_proxy_key_in_paths(
     let document = config
         .parse::<DocumentMut>()
         .map_err(|error| error.to_string())?;
-    if codex_config_openai_base_url(&config).as_deref() != Some(&metadata.bound_base_url)
+    if document
+        .get("openai_base_url")
+        .and_then(toml_edit::Item::as_str)
+        .and_then(normalize_codex_proxy_base_url)
+        .as_deref()
+        != Some(&metadata.bound_base_url)
         || document
             .get("model_provider")
             .and_then(toml_edit::Item::as_str)
@@ -91,7 +103,74 @@ fn bound_proxy_key_in_paths(
     Ok(auth
         .get("OPENAI_API_KEY")
         .and_then(Value::as_str)
-        .map(str::to_string))
+        .map(|key| (key.to_string(), document)))
+}
+
+pub(crate) fn fast_mode(document: &DocumentMut) -> Option<bool> {
+    match document.get("service_tier")?.as_str()? {
+        "priority" | "fast" => Some(true),
+        "default" | "standard" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_fast_mode(document: &mut DocumentMut, enabled: bool) -> Result<(), String> {
+    write_fast_mode_at(&current_codex_config_path()?, document, enabled)
+}
+
+fn write_fast_mode_at(
+    path: &Path,
+    document: &mut DocumentMut,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut tier = toml_edit::Value::from(if enabled { "fast" } else { "default" });
+    if let Some(old) = document
+        .get("service_tier")
+        .and_then(toml_edit::Item::as_value)
+    {
+        *tier.decor_mut() = old.decor().clone();
+    }
+    document["service_tier"] = toml_edit::Item::Value(tier);
+    write_file_atomically(path, document.to_string().as_bytes())
+}
+
+pub(super) fn shared_config_for_account(config: String) -> Result<String, String> {
+    if !config.contains(CATALOG_FILE_NAME) {
+        return Ok(config);
+    }
+    let Ok(mut document) = config.parse::<DocumentMut>() else {
+        return Ok(config);
+    };
+    if !has_managed_catalog(&document) {
+        return Ok(config);
+    }
+
+    // The routing profile is leaving the managed proxy. Carry forward shared
+    // preferences and restore the service tier from before the binding.
+    let Some(metadata) = read_optional_text(&codex_proxy_backup_metadata_path()?)? else {
+        return Ok(config);
+    };
+    let metadata: CodexProxyBindingBackupMetadata =
+        serde_json::from_str(&metadata).map_err(|error| error.to_string())?;
+    let original = if metadata.config_existed {
+        read_optional_text(&codex_proxy_config_backup_path()?)?
+    } else {
+        None
+    };
+    restore_service_tier(&mut document, original.as_deref());
+    Ok(document.to_string())
+}
+
+fn restore_service_tier(document: &mut DocumentMut, original: Option<&str>) {
+    let original = original.and_then(|raw| raw.parse::<DocumentMut>().ok());
+    if let Some(tier) = original
+        .as_ref()
+        .and_then(|saved| saved.get("service_tier"))
+    {
+        document["service_tier"] = tier.clone();
+    } else {
+        document.remove("service_tier");
+    }
 }
 
 pub(crate) fn sync_proxy_catalog(catalog: &Value) -> Result<(), String> {

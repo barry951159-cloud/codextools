@@ -1,6 +1,34 @@
 //! Sync only on binding, startup, or policy changes, never on status polling.
 use super::*;
 
+/// The active Codex profile owns the tier. Never copy it into shared account settings.
+pub(crate) async fn codex_fast_mode_internal(
+    state: &AppState,
+    enabled: Option<bool>,
+) -> Result<Option<bool>, String> {
+    let _guard = state.store_lock.lock().await;
+    let Some((binding, mut config)) = profile_files::bound_proxy_config()? else {
+        return Ok(None);
+    };
+    if let Some(enabled) = enabled {
+        let runtime = state.api_proxy.lock().await;
+        let handle = runtime.as_ref().ok_or("请先启动本机 API 反代")?;
+        let keys = handle.api_keys.read().map_err(|e| e.to_string())?;
+        let key = keys
+            .iter()
+            .find(|key| key.enabled && key.key == binding)
+            .ok_or("当前绑定的反代 Key 已失效")?;
+        let tier = if enabled { "fast" } else { "default" };
+        if !key.allowed_service_tiers.is_empty()
+            && !key.allowed_service_tiers.iter().any(|v| v == tier)
+        {
+            return Err(format!("当前反代 Key 未允许服务等级 {tier}"));
+        }
+        profile_files::set_fast_mode(&mut config, enabled)?;
+    }
+    Ok(Some(profile_files::fast_mode(&config).unwrap_or(false)))
+}
+
 pub(crate) async fn bind_codex_to_api_proxy_internal(
     app: &AppHandle,
     state: &AppState,
@@ -26,7 +54,8 @@ pub(crate) async fn bind_codex_to_api_proxy_internal(
             .into_iter()
             .find(|key| key.enabled && key.key == api_key)
             .ok_or_else(|| "当前反代 API Key 已失效，请重新生成后绑定。".to_string())?;
-        let catalog = codex_catalog::catalog_for_key(&settings, &key, status.agy_base_url.is_some());
+        let catalog =
+            codex_catalog::catalog_for_key(&settings, &key, status.agy_base_url.is_some());
         profile_files::bind_codex_to_api_proxy(base_url, api_key, &catalog)?;
     }
     get_api_proxy_status_internal(app, state).await
