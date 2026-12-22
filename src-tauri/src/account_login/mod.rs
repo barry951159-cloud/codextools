@@ -45,6 +45,7 @@ pub(crate) fn is_login_window_label(label: &str) -> bool {
     label == WINDOW_LABEL || label.starts_with(WINDOW_LABEL_PREFIX)
 }
 
+#[derive(Clone)]
 struct Credentials {
     account_email: String,
     email: Option<String>,
@@ -129,16 +130,23 @@ enum Field {
     Rejected,
 }
 
+enum WindowOutcome {
+    Callback(String),
+    Closed,
+    RestartForSmsTimeout,
+    Error(String),
+}
+
 struct LoginFlow {
     id: String,
+    attempt_id: String,
     window_label: String,
     email: String,
     reauthorize_account_id: Option<String>,
-    emit_progress: bool,
     key: String,
     credentials: Mutex<Credentials>,
     sms: automatic_sms::AutomaticSms,
-    finished: mpsc::UnboundedSender<Result<Option<String>, String>>,
+    finished: mpsc::UnboundedSender<WindowOutcome>,
 }
 
 struct BatchLoginItem {
@@ -329,7 +337,7 @@ pub(crate) async fn cancel_credential_login(
     };
     for flow in flows {
         flow.sms.stop();
-        let _ = flow.finished.send(Ok(None));
+        let _ = flow.finished.send(WindowOutcome::Closed);
         if let Some(window) = app.get_webview_window(&flow.window_label) {
             let _ = window.destroy();
         }
@@ -382,11 +390,15 @@ async fn request_login_field(
                 )
             })
         }),
-        Field::Sms => flow
-            .sms
-            .code(&app)
-            .await
-            .map(|opt| opt.map(|code| (code, None))),
+        Field::Sms => match flow.sms.code(&app).await {
+            Ok(automatic_sms::CodePollOutcome::Code(code)) => Ok(Some((code, None))),
+            Ok(automatic_sms::CodePollOutcome::Stopped) => Ok(None),
+            Ok(automatic_sms::CodePollOutcome::RestartRequired) => {
+                let _ = flow.finished.send(WindowOutcome::RestartForSmsTimeout);
+                return Ok(());
+            }
+            Err(error) => Err(error),
+        },
         Field::Rejected => flow.sms.replace_phone(&app).await.map(|opt| {
             opt.map(|target| {
                 (
@@ -405,7 +417,7 @@ async fn request_login_field(
     let delivery = match delivery {
         Ok(value) => value,
         Err(error) => {
-            let _ = flow.finished.send(Err(error.clone()));
+            let _ = flow.finished.send(WindowOutcome::Error(error.clone()));
             return Err(error);
         }
     };
@@ -538,18 +550,24 @@ async fn login_window(
     session: &LoginSession,
     window_build_lock: &tokio::sync::Mutex<()>,
     flow: &LoginFlow,
-    mut receiver: mpsc::UnboundedReceiver<Result<Option<String>, String>>,
+    mut receiver: mpsc::UnboundedReceiver<WindowOutcome>,
     prepared: crate::models::PreparedOauthLogin,
     expires_at: i64,
     position: Option<(f64, f64)>,
     index: usize,
     total: usize,
-) -> Result<Option<String>, String> {
+) -> WindowOutcome {
     if session.is_cancelled() {
-        return Ok(None);
+        return WindowOutcome::Closed;
     }
-    let redirect = Url::parse(&prepared.redirect_uri).map_err(|e| e.to_string())?;
-    let start = Url::parse(&prepared.auth_url).map_err(|e| e.to_string())?;
+    let redirect = match Url::parse(&prepared.redirect_uri) {
+        Ok(url) => url,
+        Err(error) => return WindowOutcome::Error(error.to_string()),
+    };
+    let start = match Url::parse(&prepared.auth_url) {
+        Ok(url) => url,
+        Err(error) => return WindowOutcome::Error(error.to_string()),
+    };
     let title = if total > 1 {
         format!("Codex · {} ({}/{})", flow.email, index + 1, total)
     } else {
@@ -557,12 +575,21 @@ async fn login_window(
     };
     #[cfg(not(target_os = "macos"))]
     let profile_dir = {
-        let dir = login_profiles_root(app)?.join(&flow.id);
+        let root = match login_profiles_root(app) {
+            Ok(root) => root,
+            Err(error) => return WindowOutcome::Error(error),
+        };
+        let dir = root.join(&flow.attempt_id);
         let dir_for_create = dir.clone();
-        tauri::async_runtime::spawn_blocking(move || crate::store_lock::private_dir(&dir_for_create))
-            .await
-            .map_err(|error| format!("准备独立浏览器目录失败: {error}"))??;
-        dir
+        match tauri::async_runtime::spawn_blocking(move || {
+            crate::store_lock::private_dir(&dir_for_create)
+        })
+        .await
+        {
+            Ok(Ok(())) => dir,
+            Ok(Err(error)) => return WindowOutcome::Error(error),
+            Err(error) => return WindowOutcome::Error(format!("准备独立浏览器目录失败: {error}")),
+        }
     };
 
     let sender = flow.finished.clone();
@@ -578,7 +605,7 @@ async fn login_window(
         if session.is_cancelled() {
             #[cfg(not(target_os = "macos"))]
             cleanup_profile_dir_async(profile_dir);
-            return Ok(None);
+            return WindowOutcome::Closed;
         }
         tauri::async_runtime::spawn_blocking(move || {
             let mut builder = WebviewWindowBuilder::new(
@@ -592,7 +619,7 @@ async fn login_window(
             .initialization_script(script)
             .on_navigation(move |url| {
                 if is_callback(url, &redirect) {
-                    let _ = callback.send(Ok(Some(url.to_string())));
+                    let _ = callback.send(WindowOutcome::Callback(url.to_string()));
                     return false;
                 }
                 true
@@ -609,21 +636,21 @@ async fn login_window(
                 .map_err(|e| format!("打开登录窗口失败: {e}"))
         })
         .await
-        .map_err(|e| format!("打开登录窗口失败: {e}"))?
+        .map_err(|e| format!("打开登录窗口失败: {e}"))
     };
 
     let window = match window {
-        Ok(window) => window,
-        Err(error) => {
+        Ok(Ok(window)) => window,
+        Ok(Err(error)) | Err(error) => {
             #[cfg(not(target_os = "macos"))]
             cleanup_profile_dir_async(profile_dir);
-            return Err(error);
+            return WindowOutcome::Error(error);
         }
     };
 
     window.on_window_event(move |event| {
         if matches!(event, WindowEvent::Destroyed) {
-            let _ = sender.send(Ok(None));
+            let _ = sender.send(WindowOutcome::Closed);
         }
     });
 
@@ -631,7 +658,7 @@ async fn login_window(
         let _ = window.destroy();
         #[cfg(not(target_os = "macos"))]
         cleanup_profile_dir_async(profile_dir);
-        return Ok(None);
+        return WindowOutcome::Closed;
     }
 
     let remaining = expires_at - time::OffsetDateTime::now_utc().unix_timestamp();
@@ -641,15 +668,17 @@ async fn login_window(
     )
     .await;
     flow.sms.stop();
-    if !matches!(result, Ok(Some(Ok(None)))) {
+    if !matches!(result, Ok(Some(WindowOutcome::Closed))) {
         let _ = window.destroy();
     }
     #[cfg(not(target_os = "macos"))]
     cleanup_profile_dir_async(profile_dir);
 
-    result
-        .map_err(|_| "OAuth 授权已超时，请重新打开授权页面。".to_string())?
-        .unwrap_or(Ok(None))
+    match result {
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => WindowOutcome::Closed,
+        Err(_) => WindowOutcome::Error("OAuth 授权已超时，请重新打开授权页面。".to_string()),
+    }
 }
 
 async fn run_single_flow(
@@ -657,93 +686,139 @@ async fn run_single_flow(
     state: &AppState,
     session: &LoginSession,
     window_build_lock: &tokio::sync::Mutex<()>,
-    flow: Arc<LoginFlow>,
-    receiver: mpsc::UnboundedReceiver<Result<Option<String>, String>>,
-    pending: auth::PendingOauthLogin,
-    prepared: crate::models::PreparedOauthLogin,
+    flow_id: String,
+    initial_attempt_id: String,
+    item: BatchLoginItem,
+    emit_progress: bool,
     position: Option<(f64, f64)>,
     index: usize,
     total: usize,
 ) -> FlowOutcome {
-    if flow.emit_progress {
-        automatic_sms::progress(app, &flow.id, &flow.email, "waiting", None, None);
-    }
+    let email = item.credentials.account_email.clone();
+    let credentials_template = item.credentials;
+    let reauthorize_account_id = item.reauthorize_account_id;
+    let mut excluded_routes: HashSet<(String, String)> = HashSet::new();
+    let mut next_attempt_id = Some(initial_attempt_id);
 
-    let callback = login_window(
-        app,
-        session,
-        window_build_lock,
-        &flow,
-        receiver,
-        prepared,
-        pending.expires_at,
-        position,
-        index,
-        total,
-    )
-    .await;
-
-    session.remove_flow(&flow.window_label);
-
-    let result = match callback {
-        Ok(Some(callback_url)) => {
-            if flow.emit_progress {
-                automatic_sms::progress(app, &flow.id, &flow.email, "importing", None, None);
+    loop {
+        if session.is_cancelled() {
+            if emit_progress {
+                automatic_sms::progress(app, &flow_id, &email, "cancelled", None, None);
             }
-            let import_result = async {
-                let tokens = auth::complete_oauth_callback_login(&pending, &callback_url).await?;
-                if let Some(account_id) = flow.reauthorize_account_id.as_deref() {
-                    account_service::reauthorize_account_under_auth_lock(
-                        app, state, account_id, tokens,
-                    )
-                    .await
-                } else {
-                    let serialized = serde_json::to_string(&tokens)
-                        .map_err(|error| format!("序列化 OAuth 登录结果失败: {error}"))?;
-                    account_service::import_auth_json_accounts_under_auth_lock(
-                        app,
-                        state,
-                        vec![AuthJsonImportInput {
-                            source: flow.email.clone(),
-                            content: serialized,
-                            label: None,
-                        }],
-                    )
-                    .await
+            return FlowOutcome::Cancelled {
+                email,
+                order_warning: None,
+            };
+        }
+
+        let (pending, prepared) = match auth::prepare_oauth_login(auth::oauth_redirect_port()) {
+            Ok(pair) => pair,
+            Err(error) => {
+                if emit_progress {
+                    automatic_sms::progress(app, &flow_id, &email, "failed", None, Some(&error));
                 }
+                return FlowOutcome::Failed {
+                    email,
+                    error,
+                    order_warning: None,
+                };
             }
-            .await;
-            match import_result {
-                Ok(imported) => {
-                    if flow.emit_progress {
-                        if imported.imported_count + imported.updated_count > 0 {
+        };
+
+        let attempt_id = next_attempt_id
+            .take()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let window_label = format!("{WINDOW_LABEL_PREFIX}{attempt_id}");
+        let (finished, receiver) = mpsc::unbounded_channel();
+        let flow = Arc::new(LoginFlow {
+            id: flow_id.clone(),
+            attempt_id,
+            window_label: window_label.clone(),
+            email: email.clone(),
+            reauthorize_account_id: reauthorize_account_id.clone(),
+            key: uuid::Uuid::new_v4().simple().to_string(),
+            credentials: Mutex::new(credentials_template.clone()),
+            sms: automatic_sms::AutomaticSms::new(
+                flow_id.clone(),
+                window_label.clone(),
+                email.clone(),
+                emit_progress,
+                excluded_routes.clone(),
+            ),
+            finished,
+        });
+
+        {
+            let mut inner = session.inner.lock().unwrap();
+            if inner.cancelled {
+                if emit_progress {
+                    automatic_sms::progress(app, &flow_id, &email, "cancelled", None, None);
+                }
+                return FlowOutcome::Cancelled {
+                    email,
+                    order_warning: None,
+                };
+            }
+            inner
+                .flows
+                .insert(flow.window_label.clone(), Arc::clone(&flow));
+            inner.flow_order.push(flow.window_label.clone());
+        }
+
+        if emit_progress {
+            automatic_sms::progress(app, &flow.id, &flow.email, "waiting", None, None);
+        }
+
+        let outcome = login_window(
+            app,
+            session,
+            window_build_lock,
+            &flow,
+            receiver,
+            prepared,
+            pending.expires_at,
+            position,
+            index,
+            total,
+        )
+        .await;
+
+        session.remove_flow(&flow.window_label);
+
+        if matches!(outcome, WindowOutcome::RestartForSmsTimeout) {
+            if session.is_cancelled() {
+                let order_warning = flow.sms.complete(app, false).await.err();
+                if emit_progress {
+                    automatic_sms::progress(app, &flow.id, &flow.email, "cancelled", None, None);
+                }
+                return FlowOutcome::Cancelled {
+                    email,
+                    order_warning,
+                };
+            }
+            match flow.sms.cancel_for_restart(app).await {
+                Ok(next_excluded) => {
+                    excluded_routes = next_excluded;
+                    if session.is_cancelled() {
+                        if emit_progress {
                             automatic_sms::progress(
                                 app,
                                 &flow.id,
                                 &flow.email,
-                                "succeeded",
+                                "cancelled",
                                 None,
                                 None,
-                            );
-                        } else {
-                            let first_error = imported
-                                .failures
-                                .first()
-                                .map(|failure| failure.error.as_str());
-                            automatic_sms::progress(
-                                app,
-                                &flow.id,
-                                &flow.email,
-                                "failed",
-                                None,
-                                first_error,
                             );
                         }
+                        return FlowOutcome::Cancelled {
+                            email,
+                            order_warning: None,
+                        };
                     }
-                    Ok(Some(imported))
+                    continue;
                 }
                 Err(error) => {
-                    if flow.emit_progress {
+                    if emit_progress {
                         automatic_sms::progress(
                             app,
                             &flow.id,
@@ -753,46 +828,133 @@ async fn run_single_flow(
                             Some(&error),
                         );
                     }
-                    Err(error)
+                    return FlowOutcome::Failed {
+                        email,
+                        error,
+                        order_warning: None,
+                    };
                 }
             }
         }
-        Ok(None) => {
-            if flow.emit_progress {
-                automatic_sms::progress(app, &flow.id, &flow.email, "cancelled", None, None);
-            }
-            Ok(None)
-        }
-        Err(error) => {
-            if flow.emit_progress {
-                automatic_sms::progress(app, &flow.id, &flow.email, "failed", None, Some(&error));
-            }
-            Err(error)
-        }
-    };
 
-    let imported = result
-        .as_ref()
-        .ok()
-        .and_then(Option::as_ref)
-        .is_some_and(|result| result.imported_count + result.updated_count > 0);
-    let order_warning = flow.sms.complete(app, imported).await.err();
+        let result = match outcome {
+            WindowOutcome::Callback(callback_url) => {
+                if emit_progress {
+                    automatic_sms::progress(app, &flow.id, &flow.email, "importing", None, None);
+                }
+                let import_result = async {
+                    let tokens =
+                        auth::complete_oauth_callback_login(&pending, &callback_url).await?;
+                    if let Some(account_id) = flow.reauthorize_account_id.as_deref() {
+                        account_service::reauthorize_account_under_auth_lock(
+                            app, state, account_id, tokens,
+                        )
+                        .await
+                    } else {
+                        let serialized = serde_json::to_string(&tokens)
+                            .map_err(|error| format!("序列化 OAuth 登录结果失败: {error}"))?;
+                        account_service::import_auth_json_accounts_under_auth_lock(
+                            app,
+                            state,
+                            vec![AuthJsonImportInput {
+                                source: flow.email.clone(),
+                                content: serialized,
+                                label: None,
+                            }],
+                        )
+                        .await
+                    }
+                }
+                .await;
+                match import_result {
+                    Ok(imported) => {
+                        if emit_progress {
+                            if imported.imported_count + imported.updated_count > 0 {
+                                automatic_sms::progress(
+                                    app,
+                                    &flow.id,
+                                    &flow.email,
+                                    "succeeded",
+                                    None,
+                                    None,
+                                );
+                            } else {
+                                let first_error = imported
+                                    .failures
+                                    .first()
+                                    .map(|failure| failure.error.as_str());
+                                automatic_sms::progress(
+                                    app,
+                                    &flow.id,
+                                    &flow.email,
+                                    "failed",
+                                    None,
+                                    first_error,
+                                );
+                            }
+                        }
+                        Ok(Some(imported))
+                    }
+                    Err(error) => {
+                        if emit_progress {
+                            automatic_sms::progress(
+                                app,
+                                &flow.id,
+                                &flow.email,
+                                "failed",
+                                None,
+                                Some(&error),
+                            );
+                        }
+                        Err(error)
+                    }
+                }
+            }
+            WindowOutcome::Closed => {
+                if emit_progress {
+                    automatic_sms::progress(app, &flow.id, &flow.email, "cancelled", None, None);
+                }
+                Ok(None)
+            }
+            WindowOutcome::Error(error) => {
+                if emit_progress {
+                    automatic_sms::progress(
+                        app,
+                        &flow.id,
+                        &flow.email,
+                        "failed",
+                        None,
+                        Some(&error),
+                    );
+                }
+                Err(error)
+            }
+            WindowOutcome::RestartForSmsTimeout => unreachable!(),
+        };
 
-    match result {
-        Ok(Some(result)) => FlowOutcome::Imported {
-            email: flow.email.clone(),
-            result,
-            order_warning,
-        },
-        Ok(None) => FlowOutcome::Cancelled {
-            email: flow.email.clone(),
-            order_warning,
-        },
-        Err(error) => FlowOutcome::Failed {
-            email: flow.email.clone(),
-            error,
-            order_warning,
-        },
+        let imported = result
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .is_some_and(|result| result.imported_count + result.updated_count > 0);
+        let order_warning = flow.sms.complete(app, imported).await.err();
+
+        return match result {
+            Ok(Some(result)) => FlowOutcome::Imported {
+                email,
+                result,
+                order_warning,
+            },
+            Ok(None) => FlowOutcome::Cancelled {
+                email,
+                order_warning,
+            },
+            Err(error) => FlowOutcome::Failed {
+                email,
+                error,
+                order_warning,
+            },
+        };
     }
 }
 
@@ -891,34 +1053,10 @@ async fn execute_login_batch(
     let mut active_ids = HashSet::with_capacity(total);
 
     for (index, item) in items.into_iter().enumerate() {
-        let (pending, prepared) = auth::prepare_oauth_login(auth::oauth_redirect_port())?;
         let flow_id = uuid::Uuid::new_v4().simple().to_string();
-        let window_label = format!("{WINDOW_LABEL_PREFIX}{flow_id}");
-        let email = item.credentials.account_email.clone();
-        let (finished, receiver) = mpsc::unbounded_channel();
-        let flow = Arc::new(LoginFlow {
-            id: flow_id.clone(),
-            window_label: window_label.clone(),
-            email: email.clone(),
-            reauthorize_account_id: item.reauthorize_account_id,
-            emit_progress,
-            key: uuid::Uuid::new_v4().simple().to_string(),
-            credentials: Mutex::new(item.credentials),
-            sms: automatic_sms::AutomaticSms::new(flow_id.clone(), email, emit_progress),
-            finished,
-        });
-        active_ids.insert(flow_id);
-        tasks_setup.push((flow, receiver, pending, prepared, positions[index], index));
-    }
-
-    {
-        let mut inner = session.inner.lock().unwrap();
-        for (flow, _, _, _, _, _) in &tasks_setup {
-            inner
-                .flows
-                .insert(flow.window_label.clone(), Arc::clone(flow));
-            inner.flow_order.push(flow.window_label.clone());
-        }
+        let attempt_id = flow_id.clone();
+        active_ids.insert(attempt_id.clone());
+        tasks_setup.push((flow_id, attempt_id, item, positions[index], index));
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -927,23 +1065,23 @@ async fn execute_login_batch(
     }
 
     let window_build_lock = tokio::sync::Mutex::new(());
-    let futures = tasks_setup.into_iter().map(
-        |(flow, receiver, pending, prepared, position, index)| {
+    let futures = tasks_setup
+        .into_iter()
+        .map(|(flow_id, attempt_id, item, position, index)| {
             run_single_flow(
                 app,
                 state,
                 session,
                 &window_build_lock,
-                flow,
-                receiver,
-                pending,
-                prepared,
+                flow_id,
+                attempt_id,
+                item,
+                emit_progress,
                 position,
                 index,
                 total,
             )
-        },
-    );
+        });
 
     Ok(join_all(futures).await)
 }

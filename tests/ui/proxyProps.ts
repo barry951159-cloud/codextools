@@ -2,6 +2,7 @@ import type { ApiProxyPanelProps } from "../../src/components/proxy/types";
 import {
   DEFAULT_API_PROXY_STATUS,
   DEFAULT_CLOUDFLARED_STATUS,
+  DEFAULT_SETTINGS,
 } from "./defaults";
 
 const noop = () => {};
@@ -21,7 +22,7 @@ export function proxyProps(
     apiProxyUsageClearing: false,
     apiProxyUsageExporting: false,
     accountCount: 0,
-    autoStartEnabled: false,
+    autoStartEnabled: DEFAULT_SETTINGS.autoStartApiProxy,
     savedPort: 8787,
     loadBalanceMode: "average",
     sequentialFiveHourLimitPercent: 80,

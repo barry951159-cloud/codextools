@@ -822,7 +822,7 @@ impl Default for AppSettings {
             restart_opencode_desktop_on_switch: false,
             restart_editors_on_switch: false,
             restart_editor_targets: Vec::new(),
-            auto_start_api_proxy: false,
+            auto_start_api_proxy: true,
             api_proxy_port: default_api_proxy_port(),
             api_proxy_load_balance_mode: ApiProxyLoadBalanceMode::default(),
             account_order: Vec::new(),
@@ -1214,6 +1214,18 @@ mod tests {
             credits: None,
             reset_credits: None,
         }
+    }
+
+    #[test]
+    fn api_proxy_starts_by_default_unless_disabled() {
+        assert!(AppSettings::default().auto_start_api_proxy);
+
+        let missing: AppSettings = serde_json::from_value(json!({})).unwrap();
+        assert!(missing.auto_start_api_proxy);
+
+        let disabled: AppSettings =
+            serde_json::from_value(json!({ "autoStartApiProxy": false })).unwrap();
+        assert!(!disabled.auto_start_api_proxy);
     }
 
     #[test]

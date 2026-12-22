@@ -1,6 +1,7 @@
 use data_encoding::{BASE32, BASE32_NOPAD};
 use ring::hmac;
 
+#[derive(Clone)]
 pub(super) struct Authenticator(hmac::Key);
 
 impl Authenticator {

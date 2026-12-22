@@ -12,10 +12,13 @@
   const rejectionPattern = /(?:phone|number|sms|voip|virtual|短信|号码|手机号|电话).*(?:cannot|can't|couldn't|could not|unable|not supported|unsupported|not available|unavailable|invalid|not valid|try another|another number|different number|other number|already|linked|maximum|too many|limit|blocked|failed|无法|不能|不支持|不可用|无效|更换|换一个|换个|其他|已被|已绑定|上限|失败)|(?:cannot|can't|couldn't|could not|unable|not supported|unsupported|not available|unavailable|invalid|not valid|try another|another number|different number|other number|already|linked|maximum|too many|limit|blocked|failed|无法|不能|不支持|不可用|无效|更换|换一个|换个|其他|已被|已绑定|上限|失败).*(?:phone|number|sms|voip|virtual|短信|号码|手机号|电话)/i;
   const whatsappPattern = /whatsapp/i;
   const smsChannelPattern = /(?:sms|text\s*message|短信)/i;
+  const resendSmsPattern = /(?:resend|send\s*(?:a\s*)?new\s*code|send\s*again|重新发送|重发|再送信|재전송|다시\s*보내기|отправить.*повторно|повторно)/i;
+  const countdownPattern = /(?:\(\s*\d+\s*[s秒]?\s*\)|\b\d+\s*(?:s|sec|seconds?|秒)\b)/i;
   const noOptionPattern = /^(?:no|false|否|没有|不是)$/i;
   let prepared = null;
   let queued = false;
   let filling = false;
+  let resendPending = false;
   let staleAlerts = new Map();
   let smsChannelToggled = new WeakSet();
   let phoneSubmitSawLoading = false;
@@ -37,6 +40,8 @@
     `${buttonText(element)} ${element.value || ""} ${element.name || ""} ${element.getAttribute?.("data-dd-action-name") || ""}`;
   const isWhatsAppButton = element => whatsappPattern.test(buttonDescriptor(element));
   const isSmsButton = element => !isWhatsAppButton(element) && smsChannelPattern.test(buttonDescriptor(element));
+  const isResendControl = element => !isWhatsAppButton(element) && resendSmsPattern.test(buttonDescriptor(element));
+  const hasCountdown = element => countdownPattern.test(buttonText(element));
   const continueText = /^(continue|next|sign in|log in|verify|verify code|confirm|submit|send code|send sms|继续|继续登录|下一步|登录|验证|验证并继续|确认|确认并继续|提交|发送验证码|发送短信|続行|次へ|ログイン|確認|계속|다음|로그인|확인|продолжить|далее|войти|подтвердить)$/i;
   const matchesContinueText = element => continueText.test(buttonText(element));
 
@@ -169,6 +174,14 @@
     return undefined;
   }
 
+  function resendButton(input) {
+    const scope = input.form ?? input.closest('[role="dialog"], main, [role="main"]') ?? document.body;
+    const candidates = Array.from(
+      scope.querySelectorAll('button, input[type="button"], input[type="submit"], [role="button"], a'),
+    ).filter(element => isVisible(element) && isResendControl(element));
+    return candidates.find(isSmsButton) ?? candidates[0];
+  }
+
   function rejectionAlerts(input) {
     const candidates = new Set(
       document.querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-live="polite"]')
@@ -214,11 +227,18 @@
     return null;
   }
 
+  window.__codexResendSms = () => {
+    if (location.origin !== origin) return;
+    resendPending = true;
+    schedule();
+  };
+
   window.__codexFill = async (field, value, requestPage = pageId, meta = null) => {
     const isReplacement = field === "rejected";
     const targetField = isReplacement ? "phone" : field;
     const [current, input] = loginField();
     if (requestPage !== pageId || location.origin !== origin || current !== targetField) return;
+    if (targetField === "sms") resendPending = false;
     if (isReplacement) {
       if (!requested.has("rejected") || !sessionStorage.getItem(phoneKey)) return;
       requested.add("phone");
@@ -304,7 +324,22 @@
         phoneSubmitSawLoading = true;
       }
     }
-    if (!field || submitted.has(field)) return;
+    if (!field || submitted.has(field)) {
+      if (field !== "sms" || submitted.has("sms")) resendPending = false;
+      return;
+    }
+    if (resendPending) {
+      if (field !== "sms" || prepared?.field === "sms") {
+        resendPending = false;
+      } else {
+        const resend = resendButton(input);
+        if (resend && enabled(resend) && !hasCountdown(resend)) {
+          resendPending = false;
+          resend.click();
+          return;
+        }
+      }
+    }
     if (!requested.has(field)) {
       requested.add(field);
       void window.__TAURI_INTERNALS__.invoke("request_login_field", { field, pageId, loginKey }).catch(() => {});

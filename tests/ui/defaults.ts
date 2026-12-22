@@ -25,7 +25,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   restartOpencodeDesktopOnSwitch: false,
   restartEditorsOnSwitch: false,
   restartEditorTargets: [],
-  autoStartApiProxy: false,
+  autoStartApiProxy: true,
   apiProxyPort: 8787,
   apiProxyLoadBalanceMode: "average",
   accountOrder: [],

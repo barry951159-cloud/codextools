@@ -15,7 +15,7 @@ struct Order {
     sms: Option<Vec<Sms>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Sms {
     code: Option<String>,
     created_at: Option<String>,
@@ -28,7 +28,7 @@ pub(crate) struct OrderSummary {
     code: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(super) struct Activation {
     pub id: u64,
     pub phone: String,
@@ -449,10 +449,6 @@ pub(super) async fn read_order(token: &str, order_id: &str) -> Result<OrderSumma
         .order::<Order>(token, &format!("check/{id}"), "查询")
         .await
         .map(Order::summary)
-}
-
-pub(super) async fn read_activation(token: &str, id: u64) -> Result<Activation, String> {
-    api()?.read_activation(token, id).await
 }
 
 pub(super) async fn finish_activation(token: &str, id: u64) -> Result<(), String> {

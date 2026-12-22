@@ -5,15 +5,25 @@ use futures_util::{
     future::{BoxFuture, Shared},
     FutureExt,
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{watch, Mutex};
 
 use super::fivesim::{self, PhoneTarget};
 
+const SMS_WAIT_STAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const SMS_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CodePollOutcome {
+    Code(String),
+    Stopped,
+    RestartRequired,
+}
+
 #[derive(Default)]
 struct State {
     purchase_requested: bool,
-    code: Option<Shared<BoxFuture<'static, Result<Option<String>, String>>>>,
+    code: Option<Shared<BoxFuture<'static, Result<CodePollOutcome, String>>>>,
     token: Option<String>,
     order: Option<fivesim::Activation>,
     target: Option<PhoneTarget>,
@@ -22,6 +32,7 @@ struct State {
 
 pub(super) struct AutomaticSms {
     flow_id: String,
+    window_label: String,
     email: String,
     emit_progress: bool,
     state: Mutex<State>,
@@ -29,12 +40,22 @@ pub(super) struct AutomaticSms {
 }
 
 impl AutomaticSms {
-    pub(super) fn new(flow_id: String, email: String, emit_progress: bool) -> Self {
+    pub(super) fn new(
+        flow_id: String,
+        window_label: String,
+        email: String,
+        emit_progress: bool,
+        excluded_routes: HashSet<(String, String)>,
+    ) -> Self {
         Self {
             flow_id,
+            window_label,
             email,
             emit_progress,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                excluded_routes,
+                ..State::default()
+            }),
             stopped: watch::channel(false).0,
         }
     }
@@ -182,17 +203,17 @@ impl AutomaticSms {
         Ok((!*self.stopped.borrow()).then_some(target))
     }
 
-    pub(super) async fn code(&self, app: &AppHandle) -> Result<Option<String>, String> {
+    pub(super) async fn code(&self, app: &AppHandle) -> Result<CodePollOutcome, String> {
         let flight = {
             let mut state = self.state.lock().await;
             if *self.stopped.borrow() {
-                return Ok(None);
+                return Ok(CodePollOutcome::Stopped);
             }
             if let Some(flight) = &state.code {
                 flight.clone()
             } else {
                 let Some(order) = &state.order else {
-                    return Ok(None);
+                    return Ok(CodePollOutcome::Stopped);
                 };
                 if self.emit_progress {
                     progress(
@@ -207,11 +228,11 @@ impl AutomaticSms {
                 let flight = poll_code(
                     app.clone(),
                     self.flow_id.clone(),
+                    self.window_label.clone(),
                     self.email.clone(),
                     self.emit_progress,
                     state.token.clone().unwrap(),
-                    order.id,
-                    order.expires.clone(),
+                    order.clone(),
                     self.stopped.subscribe(),
                 )
                 .boxed()
@@ -221,6 +242,49 @@ impl AutomaticSms {
             }
         };
         flight.await
+    }
+
+    pub(super) async fn cancel_for_restart(
+        &self,
+        app: &AppHandle,
+    ) -> Result<HashSet<(String, String)>, String> {
+        let emit_progress = self.emit_progress;
+        self.cancel_for_restart_with(fivesim::api()?, |phase, order| {
+            if emit_progress {
+                progress(app, &self.flow_id, &self.email, phase, order, None);
+            }
+        })
+        .await
+    }
+
+    async fn cancel_for_restart_with(
+        &self,
+        api: &fivesim::Api,
+        mut on_progress: impl FnMut(&str, Option<&fivesim::Activation>),
+    ) -> Result<HashSet<(String, String)>, String> {
+        self.stop();
+        let mut state = self.state.lock().await;
+        state.code = None;
+        state.target = None;
+        let Some(order) = state.order.take() else {
+            return Ok(state.excluded_routes.clone());
+        };
+        if !order.country.is_empty() && !order.operator.is_empty() {
+            state
+                .excluded_routes
+                .insert((order.country.clone(), order.operator.clone()));
+        }
+        on_progress("restarting-sms-timeout", Some(&order));
+        let token = state.token.take().unwrap();
+        if let Err(error) = api.cancel_activation(&token, order.id).await {
+            log::warn!("5SIM 订单 {} 超时取消失败: {}", order.id, error);
+            on_progress("order-close-failed", Some(&order));
+            return Err(format!(
+                "两次接码超时，且取消 5SIM 订单 {} 失败，已停止重试。{}",
+                order.id, error
+            ));
+        }
+        Ok(state.excluded_routes.clone())
     }
 
     pub(super) async fn complete(&self, app: &AppHandle, imported: bool) -> Result<(), String> {
@@ -259,44 +323,104 @@ impl AutomaticSms {
 async fn poll_code(
     app: AppHandle,
     flow_id: String,
+    window_label: String,
     email: String,
     emit_progress: bool,
     token: String,
+    order: fivesim::Activation,
+    stopped: watch::Receiver<bool>,
+) -> Result<CodePollOutcome, String> {
+    let api = fivesim::api()?;
+    poll_code_with(
+        api,
+        &token,
+        order.id,
+        &order.expires,
+        SMS_WAIT_STAGE_TIMEOUT,
+        SMS_POLL_INTERVAL,
+        stopped,
+        || {
+            if emit_progress {
+                progress(&app, &flow_id, &email, "resending-sms", Some(&order), None);
+            }
+            if let Some(window) = app.get_webview_window(&window_label) {
+                let _ = window.eval(format!(
+                    "if (self === top && location.origin === '{}') window.__codexResendSms?.();",
+                    super::LOGIN_ORIGIN
+                ));
+            }
+        },
+        |received| {
+            if emit_progress {
+                progress(&app, &flow_id, &email, "sms", Some(received), None);
+            }
+        },
+    )
+    .await
+}
+
+async fn poll_code_with(
+    api: &fivesim::Api,
+    token: &str,
     id: u64,
-    expires: String,
+    expires: &str,
+    stage_timeout: Duration,
+    poll_interval: Duration,
     mut stopped: watch::Receiver<bool>,
-) -> Result<Option<String>, String> {
+    mut on_resend: impl FnMut(),
+    mut on_code: impl FnMut(&fivesim::Activation),
+) -> Result<CodePollOutcome, String> {
     if *stopped.borrow() {
-        return Ok(None);
+        return Ok(CodePollOutcome::Stopped);
     }
     let expires =
-        time::OffsetDateTime::parse(&expires, &time::format_description::well_known::Rfc3339)
+        time::OffsetDateTime::parse(expires, &time::format_description::well_known::Rfc3339)
             .map_err(|_| "无法读取 5SIM 订单到期时间")?;
     let remaining = (expires - time::OffsetDateTime::now_utc())
         .whole_seconds()
         .max(0) as u64;
-    let deadline = tokio::time::sleep(Duration::from_secs(remaining));
-    tokio::pin!(deadline);
+    let order_deadline = tokio::time::sleep(Duration::from_secs(remaining));
+    tokio::pin!(order_deadline);
+
+    let mut resent = false;
+    let mut stage_deadline = tokio::time::Instant::now() + stage_timeout;
     loop {
         let order = tokio::select! {
             biased;
-            _ = stopped.changed() => return Ok(None),
-            _ = &mut deadline => return Err("5SIM 订单已到期，未收到验证码".into()),
-            order = fivesim::read_activation(&token, id) => order?,
+            _ = stopped.changed() => return Ok(CodePollOutcome::Stopped),
+            _ = tokio::time::sleep_until(stage_deadline) => {
+                if !resent {
+                    resent = true;
+                    on_resend();
+                    stage_deadline = tokio::time::Instant::now() + stage_timeout;
+                    continue;
+                }
+                return Ok(CodePollOutcome::RestartRequired);
+            }
+            _ = &mut order_deadline => return Ok(CodePollOutcome::RestartRequired),
+            order = api.read_activation(token, id) => order?,
         };
         if let Some(code) = order.code() {
-            if emit_progress {
-                progress(&app, &flow_id, &email, "sms", Some(&order), None);
-            }
-            return Ok(Some(code));
+            on_code(&order);
+            return Ok(CodePollOutcome::Code(code));
         }
         if !order.pending() {
-            return Err("5SIM 订单已结束，未收到验证码".into());
+            return Ok(CodePollOutcome::RestartRequired);
         }
         tokio::select! {
-            _ = stopped.changed() => return Ok(None),
-            _ = &mut deadline => return Err("5SIM 订单已到期，未收到验证码".into()),
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+            biased;
+            _ = stopped.changed() => return Ok(CodePollOutcome::Stopped),
+            _ = tokio::time::sleep_until(stage_deadline) => {
+                if !resent {
+                    resent = true;
+                    on_resend();
+                    stage_deadline = tokio::time::Instant::now() + stage_timeout;
+                    continue;
+                }
+                return Ok(CodePollOutcome::RestartRequired);
+            }
+            _ = &mut order_deadline => return Ok(CodePollOutcome::RestartRequired),
+            _ = tokio::time::sleep(poll_interval) => {}
         }
     }
 }
@@ -412,7 +536,13 @@ mod tests {
         })
         .await;
 
-        let sms = AutomaticSms::new("flow-1".into(), "demo@example.org".into(), false);
+        let sms = AutomaticSms::new(
+            "flow-1".into(),
+            "codex-account-login-1".into(),
+            "demo@example.org".into(),
+            false,
+            HashSet::new(),
+        );
         let first = sms
             .phone_with(&api, || Ok("tok".into()), |_, _| {})
             .await
@@ -471,7 +601,13 @@ mod tests {
         })
         .await;
 
-        let sms = AutomaticSms::new("flow-2".into(), "demo@example.org".into(), false);
+        let sms = AutomaticSms::new(
+            "flow-2".into(),
+            "codex-account-login-2".into(),
+            "demo@example.org".into(),
+            false,
+            HashSet::new(),
+        );
         assert_eq!(
             sms.phone_with(&api, || Ok("tok".into()), |_, _| {})
                 .await
@@ -496,5 +632,131 @@ mod tests {
                 "/v1/user/cancel/201",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn sms_poll_resends_after_first_timeout_and_accepts_code_in_second_window() {
+        let resent_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resent_for_server = Arc::clone(&resent_flag);
+        let (api, _, task) = mock_router(move |path, _| match path {
+            "/v1/user/check/301" => {
+                let sms = if resent_for_server.load(std::sync::atomic::Ordering::SeqCst) {
+                    serde_json::json!([{ "code": "654321" }])
+                } else {
+                    serde_json::Value::Null
+                };
+                (
+                    200,
+                    serde_json::json!({
+                        "id": 301,
+                        "phone": "+48501234567",
+                        "price": 0.072,
+                        "country": "poland",
+                        "operator": "virtual58",
+                        "expires": "2030-01-01T00:00:00Z",
+                        "status": if sms.is_null() { "PENDING" } else { "RECEIVED" },
+                        "sms": sms
+                    })
+                    .to_string(),
+                )
+            }
+            other => panic!("unexpected path: {other}"),
+        })
+        .await;
+
+        let (_tx, rx) = watch::channel(false);
+        let mut resend_calls = 0usize;
+        let mut code_callbacks = 0usize;
+        let outcome = poll_code_with(
+            &api,
+            "tok",
+            301,
+            "2030-01-01T00:00:00Z",
+            Duration::from_millis(90),
+            Duration::from_millis(25),
+            rx,
+            || {
+                resend_calls += 1;
+                resent_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            |_| {
+                code_callbacks += 1;
+            },
+        )
+        .await
+        .unwrap();
+
+        task.abort();
+        assert_eq!(outcome, CodePollOutcome::Code("654321".into()));
+        assert_eq!(resend_calls, 1);
+        assert_eq!(code_callbacks, 1);
+    }
+
+    #[tokio::test]
+    async fn sms_poll_requests_restart_after_second_timeout_and_cancels_order_excluding_route() {
+        let (api, requests, task) = mock_router(|path, _| match path {
+            "/v1/guest/prices?product=openai" => (200, sample_prices()),
+            "/v1/guest/countries" => (200, sample_countries()),
+            "/v1/user/buy/activation/poland/virtual58/openai" => (
+                200,
+                activation_json(401, "+48501234567", "poland", "virtual58", 0.072),
+            ),
+            "/v1/user/check/401" => (
+                200,
+                activation_json(401, "+48501234567", "poland", "virtual58", 0.072),
+            ),
+            "/v1/user/cancel/401" => (
+                200,
+                activation_json(401, "+48501234567", "poland", "virtual58", 0.072),
+            ),
+            other => panic!("unexpected path: {other}"),
+        })
+        .await;
+
+        let sms = AutomaticSms::new(
+            "flow-3".into(),
+            "codex-account-login-3".into(),
+            "demo@example.org".into(),
+            false,
+            HashSet::new(),
+        );
+        sms.phone_with(&api, || Ok("tok".into()), |_, _| {})
+            .await
+            .unwrap();
+
+        let (_tx, rx) = watch::channel(false);
+        let mut resend_calls = 0usize;
+        let outcome = poll_code_with(
+            &api,
+            "tok",
+            401,
+            "2030-01-01T00:00:00Z",
+            Duration::from_millis(70),
+            Duration::from_millis(20),
+            rx,
+            || {
+                resend_calls += 1;
+            },
+            |_| panic!("no sms should arrive"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, CodePollOutcome::RestartRequired);
+        assert_eq!(resend_calls, 1);
+
+        let mut progress_phases = Vec::new();
+        let excluded = sms
+            .cancel_for_restart_with(&api, |phase, _| progress_phases.push(phase.to_string()))
+            .await
+            .unwrap();
+
+        task.abort();
+        assert_eq!(progress_phases, vec!["restarting-sms-timeout"]);
+        assert!(excluded.contains(&("poland".into(), "virtual58".into())));
+        assert!(requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/v1/user/cancel/401"));
     }
 }

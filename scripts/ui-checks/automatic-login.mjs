@@ -729,6 +729,65 @@ const checks = [
       ]);
     }, { initialPhone: { phone: "+6281234567890", meta: { iso: "ID", prefix: "+62" } } });
   }],
+  ["SMS verification resends via SMS (not WhatsApp) after countdown and submits code when received", async () => {
+    const doc = () => `<!doctype html><html><head><meta charset="utf-8"></head><body>
+      <main>
+        <form id="sms-form">
+          <input name="code" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+          <button type="submit">继续</button>
+          <button type="button" id="resend-wa">通过 WhatsApp 重新发送</button>
+          <button type="button" id="resend-sms" disabled>重新发送验证码 (2s)</button>
+        </form>
+      </main>
+      <script>
+        sessionStorage.setItem("codex-tools-automatic-phone", "+48501234567");
+        const form = document.getElementById("sms-form");
+        const resendWa = document.getElementById("resend-wa");
+        const resendSms = document.getElementById("resend-sms");
+        resendWa.addEventListener("click", () => void window.__record({ kind: "resend", channel: "whatsapp" }));
+        resendSms.addEventListener("click", () => {
+          void window.__record({ kind: "resend", channel: "sms" });
+          window.__resent = true;
+        });
+        form.addEventListener("submit", async event => {
+          event.preventDefault();
+          await window.__record({ kind: "submit", code: form.querySelector("input").value });
+          window.__fixtureSettled = true;
+        });
+      </script>
+    </body></html>`;
+    await withFixture(doc, async ({ page, events }) => {
+      await page.goto(`${origin}/phone-verification`);
+      await page.waitForFunction(() => window.__fixtureRequests.some(request => request.field === "sms"));
+      const pageId = await page.evaluate(() => window.__fixtureRequests.find(request => request.field === "sms").pageId);
+
+      // Trigger resend while countdown/disabled is still active.
+      await page.evaluate(() => window.__codexResendSms());
+      await page.waitForTimeout(40);
+      assert.equal(events.filter(event => event.kind === "resend").length, 0, "must wait until countdown clears and resend enables");
+
+      // Enable SMS resend button and clear countdown text.
+      await page.evaluate(() => {
+        const btn = document.getElementById("resend-sms");
+        btn.disabled = false;
+        btn.textContent = "重新发送验证码";
+      });
+      await page.waitForFunction(() => window.__resent);
+      assert.deepEqual(events.filter(event => event.kind === "resend"), [
+        { kind: "resend", channel: "sms" },
+      ]);
+
+      // Deliver SMS code after resend and verify submission.
+      await page.evaluate(({ value, current }) => window.__codexFill("sms", value, current), {
+        value: credentials.sms,
+        current: pageId,
+      });
+      await page.waitForFunction(() => window.__fixtureSettled);
+      assert.deepEqual(events.filter(event => event.kind === "submit"), [
+        { kind: "submit", code: credentials.sms },
+      ]);
+    }, { holdFields: ["sms"] });
+  }],
   ["email submission stays under 100ms without animation frames and waits for an enabled button", async () => {
     await withFixture(() => html(throttledEmailDocument), async ({ page, events }) => {
       await page.goto(`${origin}/log-in`);

@@ -22,6 +22,8 @@ type LoginPhase =
   | "phone"
   | "replacing-phone"
   | "waiting-sms"
+  | "resending-sms"
+  | "restarting-sms-timeout"
   | "sms"
   | "importing"
   | "succeeded"
@@ -97,12 +99,13 @@ export function CredentialLogin({ formId, busy, onLogin }: CredentialLoginProps)
         const index = current.findIndex((item) => (item.flowId ?? "") === key);
         if (index === -1) return [...current, payload];
         const next = current.slice();
+        const resetOrder = payload.phase === "waiting";
         next[index] = {
           ...next[index],
           ...payload,
-          orderId: payload.orderId ?? next[index].orderId,
-          phone: payload.phone ?? next[index].phone,
-          price: payload.price ?? next[index].price,
+          orderId: resetOrder ? null : (payload.orderId ?? next[index].orderId),
+          phone: resetOrder ? null : (payload.phone ?? next[index].phone),
+          price: resetOrder ? null : (payload.price ?? next[index].price),
         };
         return next;
       });
