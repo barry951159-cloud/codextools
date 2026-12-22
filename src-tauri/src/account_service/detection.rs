@@ -240,6 +240,9 @@ where
     );
     let node = crate::utils::find_command_path("node").ok_or("runtime")?;
     let mut command = tokio::process::Command::from(crate::utils::new_background_command(node));
+    // Node.js 加载入口脚本时无法解析 Tauri 资源路径的 \\?\ 前缀。
+    #[cfg(windows)]
+    let script = tauri::utils::display_path(script);
     command
         .arg(script)
         .args([
@@ -479,8 +482,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires npm run detector:install and Node 22, no upstream traffic"]
     async fn real_lmfpd_with_synthetic_responses() {
-        let script =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("detector/node_modules/lmfpd/bin/fpd.js");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .canonicalize()
+            .unwrap()
+            .join("detector/node_modules/lmfpd/bin/fpd.js");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = calls.clone();
         let report = with_detector(&script, "gpt-6.2-sol", move |prompt| {
