@@ -29,13 +29,13 @@ try {
   await reloadConfig.click();
   assert.equal(await line.inputValue(), "demo@example.org----preview----MZXW6");
 
-  await page.getByText("5SIM 短信验证码").click();
+  await page.getByText("短信接码（SMSPool / 5SIM）").click();
   assert.equal(await token.getAttribute("type"), "password");
   await token.fill("preview-only-token");
   await page.getByRole("button", { name: "保存密钥到本机" }).click();
   await page.getByPlaceholder("已保存，留空使用本机密钥").waitFor();
   assert.equal(await token.inputValue(), "");
-  await page.locator('input[name="orderId"]').fill("101");
+  await page.locator('input[name="orderId"]').fill("ORD101");
   await page.getByRole("button", { name: "查询短信" }).click();
   await page.getByText(/暂未收到短信/).waitFor();
   await start.click();
@@ -92,8 +92,13 @@ try {
     if (outcome === "updated") {
       await page.getByRole("button", { name: /添加账号/ }).click();
       await page.getByRole("button", { name: "邮箱密码 + 2FA" }).click();
-      await page.getByText("5SIM 短信验证码").click();
+      await page.getByText("短信接码（SMSPool / 5SIM）").click();
       await page.getByPlaceholder("已保存，留空使用本机密钥").waitFor();
+      await page.getByRole("button", { name: "5SIM", exact: true }).click();
+      await page.locator('input[name="token"]').fill("preview-fivesim-token");
+      await page.getByRole("button", { name: "保存密钥到本机" }).click();
+      await page.getByPlaceholder("已保存，留空使用本机密钥").waitFor();
+      await page.getByRole("button", { name: "SMSPool", exact: true }).click();
     }
     await line.fill("demo@example.org----preview----MZXW6");
     await start.click();

@@ -3,6 +3,9 @@ mod credentials_config;
 mod fivesim;
 #[cfg(windows)]
 mod fivesim_config;
+mod sms_provider;
+mod smspool;
+mod smspool_config;
 mod totp;
 
 use std::collections::{HashMap, HashSet};
@@ -703,7 +706,7 @@ async fn run_single_flow(
     loop {
         if session.is_cancelled() {
             if emit_progress {
-                automatic_sms::progress(app, &flow_id, &email, "cancelled", None, None);
+                automatic_sms::progress(app, &flow_id, &email, "cancelled", None, None, None);
             }
             return FlowOutcome::Cancelled {
                 email,
@@ -715,7 +718,15 @@ async fn run_single_flow(
             Ok(pair) => pair,
             Err(error) => {
                 if emit_progress {
-                    automatic_sms::progress(app, &flow_id, &email, "failed", None, Some(&error));
+                    automatic_sms::progress(
+                        app,
+                        &flow_id,
+                        &email,
+                        "failed",
+                        None,
+                        None,
+                        Some(&error),
+                    );
                 }
                 return FlowOutcome::Failed {
                     email,
@@ -752,7 +763,7 @@ async fn run_single_flow(
             let mut inner = session.inner.lock().unwrap();
             if inner.cancelled {
                 if emit_progress {
-                    automatic_sms::progress(app, &flow_id, &email, "cancelled", None, None);
+                    automatic_sms::progress(app, &flow_id, &email, "cancelled", None, None, None);
                 }
                 return FlowOutcome::Cancelled {
                     email,
@@ -766,7 +777,7 @@ async fn run_single_flow(
         }
 
         if emit_progress {
-            automatic_sms::progress(app, &flow.id, &flow.email, "waiting", None, None);
+            automatic_sms::progress(app, &flow.id, &flow.email, "waiting", None, None, None);
         }
 
         let outcome = login_window(
@@ -789,7 +800,15 @@ async fn run_single_flow(
             if session.is_cancelled() {
                 let order_warning = flow.sms.complete(app, false).await.err();
                 if emit_progress {
-                    automatic_sms::progress(app, &flow.id, &flow.email, "cancelled", None, None);
+                    automatic_sms::progress(
+                        app,
+                        &flow.id,
+                        &flow.email,
+                        "cancelled",
+                        None,
+                        None,
+                        None,
+                    );
                 }
                 return FlowOutcome::Cancelled {
                     email,
@@ -806,6 +825,7 @@ async fn run_single_flow(
                                 &flow.id,
                                 &flow.email,
                                 "cancelled",
+                                None,
                                 None,
                                 None,
                             );
@@ -825,6 +845,7 @@ async fn run_single_flow(
                             &flow.email,
                             "failed",
                             None,
+                            None,
                             Some(&error),
                         );
                     }
@@ -840,7 +861,15 @@ async fn run_single_flow(
         let result = match outcome {
             WindowOutcome::Callback(callback_url) => {
                 if emit_progress {
-                    automatic_sms::progress(app, &flow.id, &flow.email, "importing", None, None);
+                    automatic_sms::progress(
+                        app,
+                        &flow.id,
+                        &flow.email,
+                        "importing",
+                        None,
+                        None,
+                        None,
+                    );
                 }
                 let import_result = async {
                     let tokens =
@@ -877,6 +906,7 @@ async fn run_single_flow(
                                     "succeeded",
                                     None,
                                     None,
+                                    None,
                                 );
                             } else {
                                 let first_error = imported
@@ -888,6 +918,7 @@ async fn run_single_flow(
                                     &flow.id,
                                     &flow.email,
                                     "failed",
+                                    None,
                                     None,
                                     first_error,
                                 );
@@ -903,6 +934,7 @@ async fn run_single_flow(
                                 &flow.email,
                                 "failed",
                                 None,
+                                None,
                                 Some(&error),
                             );
                         }
@@ -912,7 +944,15 @@ async fn run_single_flow(
             }
             WindowOutcome::Closed => {
                 if emit_progress {
-                    automatic_sms::progress(app, &flow.id, &flow.email, "cancelled", None, None);
+                    automatic_sms::progress(
+                        app,
+                        &flow.id,
+                        &flow.email,
+                        "cancelled",
+                        None,
+                        None,
+                        None,
+                    );
                 }
                 Ok(None)
             }
@@ -923,6 +963,7 @@ async fn run_single_flow(
                         &flow.id,
                         &flow.email,
                         "failed",
+                        None,
                         None,
                         Some(&error),
                     );
@@ -1621,15 +1662,109 @@ pub(crate) async fn open_credential_config(app: AppHandle) -> Result<String, Str
         .map_err(|error| format!("无法打开账号配置文件: {error}"))?
 }
 
-#[tauri::command]
-pub(crate) async fn fivesim_token_saved(app: AppHandle) -> Result<Option<bool>, String> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SmsConfigStatus {
+    provider: sms_provider::SmsProvider,
+    smspool_saved: bool,
+    smspool_config_path: String,
+    fivesim_saved: Option<bool>,
+}
+
+fn fivesim_saved_status(app: &AppHandle) -> Result<Option<bool>, String> {
     #[cfg(windows)]
-    return Ok(Some(fivesim_config::path(&app)?.is_file()));
+    return Ok(Some(fivesim_config::path(app)?.is_file()));
     #[cfg(not(windows))]
     {
         let _ = app;
         Ok(None)
     }
+}
+
+fn build_sms_config_status(
+    app: &AppHandle,
+    path: &std::path::Path,
+    config: &smspool_config::FileConfig,
+) -> Result<SmsConfigStatus, String> {
+    Ok(SmsConfigStatus {
+        provider: config.provider,
+        smspool_saved: !config.api_key.is_empty(),
+        smspool_config_path: path.to_string_lossy().into_owned(),
+        fivesim_saved: fivesim_saved_status(app)?,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn load_sms_config(app: AppHandle) -> Result<SmsConfigStatus, String> {
+    let path = smspool_config::path(&app)?;
+    let path_for_load = path.clone();
+    let config = tauri::async_runtime::spawn_blocking(move || {
+        smspool_config::load_from_path(&path_for_load)
+    })
+    .await
+    .map_err(|error| format!("无法读取 SMSPool 配置文件: {error}"))??;
+    build_sms_config_status(&app, &path, &config)
+}
+
+#[tauri::command]
+pub(crate) async fn set_sms_provider(
+    app: AppHandle,
+    provider: sms_provider::SmsProvider,
+) -> Result<SmsConfigStatus, String> {
+    let path = smspool_config::path(&app)?;
+    let path_for_save = path.clone();
+    let config = tauri::async_runtime::spawn_blocking(move || {
+        smspool_config::set_provider(&path_for_save, provider)
+    })
+    .await
+    .map_err(|error| format!("无法保存接码平台配置: {error}"))??;
+    build_sms_config_status(&app, &path, &config)
+}
+
+#[tauri::command]
+pub(crate) async fn save_smspool_key(
+    app: AppHandle,
+    api_key: String,
+) -> Result<SmsConfigStatus, String> {
+    let path = smspool_config::path(&app)?;
+    let path_for_save = path.clone();
+    let config = tauri::async_runtime::spawn_blocking(move || {
+        smspool_config::save_api_key(&path_for_save, &api_key)
+    })
+    .await
+    .map_err(|error| format!("无法保存 SMSPool 配置文件: {error}"))??;
+    build_sms_config_status(&app, &path, &config)
+}
+
+#[tauri::command]
+pub(crate) async fn open_smspool_config(app: AppHandle) -> Result<String, String> {
+    let path = smspool_config::path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || smspool_config::open_path(&path))
+        .await
+        .map_err(|error| format!("无法打开 SMSPool 配置文件: {error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn read_smspool_order(
+    app: AppHandle,
+    api_key: String,
+    order_id: String,
+) -> Result<sms_provider::OrderSummary, String> {
+    let trimmed = api_key.trim().to_string();
+    let key = if trimmed.is_empty() {
+        let path = smspool_config::path(&app)?;
+        tauri::async_runtime::spawn_blocking(move || smspool_config::load_api_key(&path))
+            .await
+            .map_err(|error| format!("无法读取 SMSPool 配置文件: {error}"))??
+    } else {
+        trimmed
+    };
+    smspool::read_order(&key, &order_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn fivesim_token_saved(app: AppHandle) -> Result<Option<bool>, String> {
+    fivesim_saved_status(&app)
 }
 
 #[tauri::command]
@@ -1648,7 +1783,7 @@ pub(crate) async fn read_fivesim_order(
     app: AppHandle,
     token: String,
     order_id: String,
-) -> Result<fivesim::OrderSummary, String> {
+) -> Result<sms_provider::OrderSummary, String> {
     #[cfg(windows)]
     let token = if token.is_empty() {
         fivesim_config::load(&fivesim_config::path(&app)?)?

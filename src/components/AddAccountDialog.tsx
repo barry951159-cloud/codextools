@@ -143,6 +143,8 @@ export function AddAccountDialog({
           phase === "phone" ||
           phase === "replacing-phone" ||
           phase === "waiting-sms" ||
+          phase === "resending-sms" ||
+          phase === "restarting-sms-timeout" ||
           phase === "sms"
         ) {
           hasActiveBrowser = true;

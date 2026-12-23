@@ -1,9 +1,11 @@
 use reqwest::{header::ACCEPT, redirect, Client, RequestBuilder, StatusCode};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OnceCell};
+
+use super::sms_provider::{OrderSummary, PhoneTarget, SmsOrder, SmsProvider};
 
 const PRICES_CACHE_TTL: Duration = Duration::from_secs(15);
 const NO_FREE_PHONES_ERROR: &str = "5SIM 暂无可用的 OpenAI 号码";
@@ -21,13 +23,6 @@ struct Sms {
     created_at: Option<String>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct OrderSummary {
-    phone: String,
-    status: String,
-    code: Option<String>,
-}
-
 #[derive(Clone, Deserialize)]
 pub(super) struct Activation {
     pub id: u64,
@@ -40,13 +35,6 @@ pub(super) struct Activation {
     pub operator: String,
     status: String,
     sms: Option<Vec<Sms>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PhoneTarget {
-    pub phone: String,
-    pub iso: Option<String>,
-    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +111,26 @@ impl Activation {
             self.status.as_str(),
             "FINISHED" | "CANCELED" | "TIMEOUT" | "BANNED"
         )
+    }
+
+    pub(super) fn into_sms_order(self) -> Result<SmsOrder, String> {
+        let expires_at =
+            time::OffsetDateTime::parse(&self.expires, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| "无法读取 5SIM 订单到期时间")?
+                .unix_timestamp();
+        let code = self.code();
+        let pending = self.pending();
+        Ok(SmsOrder {
+            provider: SmsProvider::Fivesim,
+            id: self.id.to_string(),
+            phone: self.phone,
+            price: self.price,
+            expires_at,
+            country: self.country,
+            operator: self.operator,
+            code,
+            pending,
+        })
     }
 }
 
@@ -449,14 +457,6 @@ pub(super) async fn read_order(token: &str, order_id: &str) -> Result<OrderSumma
         .order::<Order>(token, &format!("check/{id}"), "查询")
         .await
         .map(Order::summary)
-}
-
-pub(super) async fn finish_activation(token: &str, id: u64) -> Result<(), String> {
-    api()?.finish_activation(token, id).await
-}
-
-pub(super) async fn cancel_activation(token: &str, id: u64) -> Result<(), String> {
-    api()?.cancel_activation(token, id).await
 }
 
 #[cfg(test)]

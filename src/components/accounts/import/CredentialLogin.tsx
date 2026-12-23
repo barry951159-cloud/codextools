@@ -31,15 +31,29 @@ type LoginPhase =
   | "cancelled"
   | "order-close-failed";
 
+type SmsProvider = "smspool" | "fivesim";
+
+type SmsConfigStatus = {
+  provider: SmsProvider;
+  smspoolSaved: boolean;
+  smspoolConfigPath: string;
+  fivesimSaved: boolean | null;
+};
+
 type LoginProgress = {
   flowId?: string | null;
   email?: string | null;
   phase: LoginPhase;
-  orderId: number | null;
+  provider?: SmsProvider | null;
+  orderId: string | number | null;
   phone: string | null;
   price: number | null;
   error?: string | null;
 };
+
+function providerLabel(provider?: SmsProvider | null): string {
+  return provider === "fivesim" ? "5SIM" : "SMSPool";
+}
 
 const TERMINAL_PHASES = new Set<LoginPhase>(["succeeded", "failed", "cancelled"]);
 
@@ -103,6 +117,7 @@ export function CredentialLogin({ formId, busy, onLogin }: CredentialLoginProps)
         next[index] = {
           ...next[index],
           ...payload,
+          provider: resetOrder ? null : (payload.provider ?? next[index].provider),
           orderId: resetOrder ? null : (payload.orderId ?? next[index].orderId),
           phone: resetOrder ? null : (payload.phone ?? next[index].phone),
           price: resetOrder ? null : (payload.price ?? next[index].price),
@@ -251,7 +266,7 @@ export function CredentialLogin({ formId, busy, onLogin }: CredentialLoginProps)
       {busy && !multiBatch && <LoginTotp flowId={singleFlow?.flowId ?? undefined} />}
       {busy && singleFlow && <LoginSmsProgress progress={singleFlow} />}
       {showBatchSummary && <BatchLoginProgress flows={flows} busy={busy} />}
-      <FiveSimOrder />
+      <SmsOrderPanel />
     </div>
   );
 }
@@ -267,7 +282,7 @@ function LoginSmsProgress({ progress }: { progress: LoginProgress }) {
       <p>{text.automaticSmsStages[progress.phase]}</p>
       {progress.orderId !== null && (
         <p>
-          5SIM #{progress.orderId} · {progress.phone} · ${progress.price}
+          {providerLabel(progress.provider)} #{progress.orderId} · {progress.phone} · ${progress.price}
         </p>
       )}
     </div>
@@ -289,7 +304,8 @@ function BatchLoginProgress({ flows, busy }: { flows: LoginProgress[]; busy: boo
               <span className="credentialBatchEmail">{flow.email || `#${index + 1}`}</span>
               <span className="credentialBatchStage">
                 {stageText}
-                {flow.orderId !== null && ` · 5SIM #${flow.orderId} (${flow.phone})`}
+                {flow.orderId !== null &&
+                  ` · ${providerLabel(flow.provider)} #${flow.orderId} (${flow.phone})`}
               </span>
             </div>
             {active && flow.flowId && <LoginTotp flowId={flow.flowId} compact />}
@@ -333,33 +349,95 @@ function LoginTotp({ flowId, compact = false }: { flowId?: string; compact?: boo
 
 type SmsOrder = { phone: string; code: string | null; status: string };
 
-function FiveSimOrder() {
+function SmsOrderPanel() {
   const { copy, locale } = useI18n();
   const text = getAccountImportCopy(locale);
   const tokenInput = useRef<HTMLInputElement>(null);
-  const [saved, setSaved] = useState<boolean | null>(null);
+  const orderInput = useRef<HTMLInputElement>(null);
+  const [provider, setProvider] = useState<SmsProvider>("smspool");
+  const [smspoolSaved, setSmspoolSaved] = useState(false);
+  const [smspoolConfigPath, setSmspoolConfigPath] = useState("");
+  const [fivesimSaved, setFivesimSaved] = useState<boolean | null>(null);
   const [hasInput, setHasInput] = useState(false);
   const [loading, setLoading] = useState(false);
   const [order, setOrder] = useState<SmsOrder | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    void invoke<boolean | null>("fivesim_token_saved").then(setSaved, (reason) =>
-      setError(String(reason)),
+    let disposed = false;
+    void invoke<SmsConfigStatus>("load_sms_config").then(
+      (config) => {
+        if (disposed) return;
+        setProvider(config.provider);
+        setSmspoolSaved(config.smspoolSaved);
+        setSmspoolConfigPath(config.smspoolConfigPath);
+        setFivesimSaved(config.fivesimSaved);
+      },
+      (reason) => {
+        if (!disposed) setError(String(reason));
+      },
     );
+    return () => {
+      disposed = true;
+    };
   }, []);
 
-  async function saveToken() {
+  const isSmspool = provider === "smspool";
+  const currentSaved = isSmspool ? smspoolSaved : fivesimSaved;
+  const canSaveSecret = isSmspool ? hasInput : fivesimSaved !== null && hasInput;
+
+  async function switchProvider(next: SmsProvider) {
+    if (next === provider || loading) return;
+    setLoading(true);
+    setError("");
+    setOrder(null);
+    try {
+      const updated = await invoke<SmsConfigStatus>("set_sms_provider", { provider: next });
+      setProvider(updated.provider);
+      setSmspoolSaved(updated.smspoolSaved);
+      setSmspoolConfigPath(updated.smspoolConfigPath);
+      setFivesimSaved(updated.fivesimSaved);
+      if (tokenInput.current) tokenInput.current.value = "";
+      if (orderInput.current) orderInput.current.value = "";
+      setHasInput(false);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function saveSecret() {
     const input = tokenInput.current!;
+    const secret = input.value.trim();
     setLoading(true);
     setError("");
     try {
-      await invoke("save_fivesim_token", { token: input.value.trim() });
+      if (isSmspool) {
+        const updated = await invoke<SmsConfigStatus>("save_smspool_key", { apiKey: secret });
+        setSmspoolSaved(updated.smspoolSaved);
+        setSmspoolConfigPath(updated.smspoolConfigPath);
+      } else {
+        await invoke("save_fivesim_token", { token: secret });
+        setFivesimSaved(true);
+      }
       input.value = "";
       setHasInput(false);
-      setSaved(true);
     } catch (reason) {
       setError(String(reason));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function openSmspoolConfig() {
+    setLoading(true);
+    setError("");
+    try {
+      const openedPath = await invoke<string>("open_smspool_config");
+      setSmspoolConfigPath(openedPath);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setLoading(false);
     }
@@ -373,14 +451,15 @@ function FiveSimOrder() {
   async function checkOrder(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
+    const secret = String(data.get("token")).trim();
+    const orderId = String(data.get("orderId")).trim();
     setLoading(true);
     setError("");
     try {
       setOrder(
-        await invoke<SmsOrder>("read_fivesim_order", {
-          token: String(data.get("token")).trim(),
-          orderId: String(data.get("orderId")).trim(),
-        }),
+        isSmspool
+          ? await invoke<SmsOrder>("read_smspool_order", { apiKey: secret, orderId })
+          : await invoke<SmsOrder>("read_fivesim_order", { token: secret, orderId }),
       );
     } catch (reason) {
       setOrder(null);
@@ -399,16 +478,41 @@ function FiveSimOrder() {
         onChange={clearResult}
         autoComplete="off"
       >
+        <div className="smsProviderRow">
+          <span className="addOauthFieldLabel">{text.smsProvider}</span>
+          <div className="smsProviderSwitch" role="group" aria-label={text.smsProvider}>
+            <button
+              type="button"
+              className={isSmspool ? "primary smsProviderButton" : "ghost smsProviderButton"}
+              aria-pressed={isSmspool}
+              disabled={loading}
+              onClick={() => void switchProvider("smspool")}
+            >
+              SMSPool
+            </button>
+            <button
+              type="button"
+              className={!isSmspool ? "primary smsProviderButton" : "ghost smsProviderButton"}
+              aria-pressed={!isSmspool}
+              disabled={loading}
+              onClick={() => void switchProvider("fivesim")}
+            >
+              5SIM
+            </button>
+          </div>
+        </div>
         <div className="smsOrderFields">
           <label className="addOauthField">
-            <span className="addOauthFieldLabel">5SIM API Token</span>
+            <span className="addOauthFieldLabel">
+              {isSmspool ? "SMSPool API Key" : "5SIM API Token"}
+            </span>
             <input
               className="addOauthInput"
               name="token"
               type="password"
               ref={tokenInput}
-              placeholder={saved ? text.smsSavedToken : undefined}
-              required={!saved}
+              placeholder={currentSaved ? text.smsSavedToken : undefined}
+              required={!currentSaved}
               disabled={loading}
               onChange={(event) => setHasInput(!!event.currentTarget.value.trim())}
             />
@@ -419,7 +523,8 @@ function FiveSimOrder() {
               className="addOauthInput"
               name="orderId"
               type="text"
-              inputMode="numeric"
+              ref={orderInput}
+              inputMode={isSmspool ? undefined : "numeric"}
               required
               disabled={loading}
             />
@@ -429,17 +534,32 @@ function FiveSimOrder() {
           <button className="ghost addAccountSecondaryAction" disabled={loading} type="submit">
             {loading ? copy.topBar.refreshing : order ? copy.topBar.manualRefresh : text.smsCheck}
           </button>
-          {saved !== null && hasInput && (
+          {canSaveSecret && (
             <button
               className="ghost addAccountSecondaryAction"
               disabled={loading}
               type="button"
-              onClick={() => void saveToken()}
+              onClick={() => void saveSecret()}
             >
               {text.smsSaveToken}
             </button>
           )}
+          {isSmspool && (
+            <button
+              className="ghost addAccountSecondaryAction"
+              disabled={loading}
+              type="button"
+              onClick={() => void openSmspoolConfig()}
+            >
+              {text.credentialOpenConfig}
+            </button>
+          )}
         </div>
+        {isSmspool && smspoolConfigPath && (
+          <code className="credentialConfigPath" title={smspoolConfigPath}>
+            {smspoolConfigPath}
+          </code>
+        )}
         {error && (
           <div className="uiFormMessage isError" role="alert">
             {error}

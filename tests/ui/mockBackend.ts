@@ -50,6 +50,9 @@ export function installPreviewBackend() {
   const commands: string[] = [];
   let fastMode = false;
   let finishLogin: (outcome: "cancel" | "failed" | "added" | "updated" | "partial") => void;
+  let smsProvider: "smspool" | "fivesim" = "smspool";
+  let savedSmspoolKey = false;
+  const smspoolConfigPath = "C:/preview/smspool.json";
   let savedToken = false;
   let savedCredentialConfig = "";
   const credentialConfigPath = "C:/preview/credential-accounts.txt";
@@ -145,6 +148,38 @@ export function installPreviewBackend() {
         return { totalCount: items.length, importedCount: items.length, updatedCount: 0, failures: [] };
       }
       if (command === "current_login_totp") return payload?.flowId === "flow-2" ? "654321" : "012345";
+      if (command === "load_sms_config") {
+        return {
+          provider: smsProvider,
+          smspoolSaved: savedSmspoolKey,
+          smspoolConfigPath,
+          fivesimSaved: savedToken,
+        };
+      }
+      if (command === "set_sms_provider") {
+        smsProvider = payload?.provider === "fivesim" ? "fivesim" : "smspool";
+        return {
+          provider: smsProvider,
+          smspoolSaved: savedSmspoolKey,
+          smspoolConfigPath,
+          fivesimSaved: savedToken,
+        };
+      }
+      if (command === "save_smspool_key") {
+        savedSmspoolKey = Boolean(String(payload?.apiKey ?? "").trim());
+        return {
+          provider: smsProvider,
+          smspoolSaved: savedSmspoolKey,
+          smspoolConfigPath,
+          fivesimSaved: savedToken,
+        };
+      }
+      if (command === "open_smspool_config") return smspoolConfigPath;
+      if (command === "read_smspool_order") {
+        if (!payload?.apiKey && !savedSmspoolKey) throw new Error("API Key required");
+        const received = commands.filter(name => name === command).length > 1;
+        return { phone: "+639171234567", code: received ? "001234" : null, status: received ? "COMPLETED" : "PENDING" };
+      }
       if (command === "fivesim_token_saved") return savedToken;
       if (command === "save_fivesim_token") {
         savedToken = Boolean(payload?.token);
