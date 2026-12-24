@@ -1,13 +1,26 @@
 <div align="center">
-  <h1>Codex Tools</h1>
+  <h1>Codex Tools（修改版）</h1>
   <p><strong>Codex 多账号管理、CLI/TUI 切换、用量查看和本地 OpenAI 兼容 API 反代工具。</strong></p>
   <p>
-    <a href="https://github.com/170-carry/codex-tools/releases"><img alt="GitHub Release" src="https://img.shields.io/github/v/release/170-carry/codex-tools?label=release"></a>
-    <a href="https://www.npmjs.com/package/@170-carry/ctc"><img alt="npm" src="https://img.shields.io/npm/v/@170-carry/ctc?label=npm"></a>
-    <a href="https://github.com/170-carry/codex-tools/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue"></a>
+    <a href="https://github.com/barry951159-cloud/codextools/releases/latest"><img alt="本仓库 Windows x64 安装包" src="https://img.shields.io/github/v/release/barry951159-cloud/codextools?label=Windows%20x64"></a>
+    <a href="https://www.npmjs.com/package/@170-carry/ctc"><img alt="上游 npm 包" src="https://img.shields.io/npm/v/@170-carry/ctc?label=upstream%20npm"></a>
+    <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue"></a>
     <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey">
   </p>
 </div>
+
+## 来源与改动
+
+本仓库基于 [170-carry/codex-tools](https://github.com/170-carry/codex-tools) 的 [v3.3.4（`c540690`）](https://github.com/170-carry/codex-tools/commit/c540690dc0338eabd4cfd70d8ffbe0dfc95f5f84) 修改，保留原作者的版权声明和 [MIT 许可证](LICENSE)。[查看与原版的完整差异](https://github.com/barry951159-cloud/codextools/compare/c540690dc0338eabd4cfd70d8ffbe0dfc95f5f84...main)
+
+| 模块 | 相对原版的主要改动 |
+| --- | --- |
+| [账号登录](src-tauri/src/account_login) | 支持邮箱、密码和验证器动态码批量登录。已保存登录配置的账号在授权过期后可自动重新登录。短信服务可选 SMSPool 或 5SIM，支持超时重试，可能产生费用。 |
+| [账号管理](src-tauri/src/account_service.rs) | 可按筛选结果批量删除账号，直接从新旧版 ZIP 批量恢复。桌面端 ZIP 和 CLI JSON 导出只保留认证与中转连接信息。 |
+| [额度显示](src/components/classic/ClassicUsageMeter.tsx) | 账号列表显示周额度重置的具体时间。修复了把 5 小时额度重置时间误显示为周额度重置时间的问题。 |
+| [API 反代](src-tauri/src/proxy_service/priority.rs) | 默认随桌面应用启动，保留已有开关设置。「优先级」模式先选周额度重置日最早的可用账号，同日按「平均」模式分配。 |
+| [账号预热](src-tauri/src/account_service/warmup.rs) | 每个账号每天首次预热生成 SVG 动画，可在列表中预览、单独重新生成或为全部 Plus 账号批量生成。生成会消耗额度。 |
+| 兼容性修复 | 修复 Windows 安装版中[模型指纹检测器](src-tauri/src/account_service/detection.rs)无法启动的问题。[本地用量统计](src-tauri/src/token_usage.rs)现在支持通过符号链接访问会话目录。 |
 
 ## Overview
 
@@ -57,9 +70,14 @@ Codex Tools 面向同时使用多个 Codex 账号的场景，提供桌面 GUI、
 
 ## Installation
 
+### Desktop App
+
+- [下载修改版 Windows x64 安装包](https://github.com/barry951159-cloud/codextools/releases/latest)。此安装包未进行 Windows 代码签名。
+- [原项目的 macOS 和 Windows 安装包](https://github.com/170-carry/codex-tools/releases/latest)由上游发布。桌面应用内的更新检查仍指向原项目，更新后可能覆盖本仓库的改动。
+
 ### CLI/TUI
 
-推荐通过 npm 安装命令行入口：
+如需本仓库的 CLI，请[从源码构建](#build-cli)。以下命令安装原项目发布的 `@170-carry/ctc`。
 
 ```bash
 npm i -g @170-carry/ctc
@@ -82,16 +100,6 @@ npx @170-carry/ctc list --json
 ```
 
 `ctc ui` 会打开本机已安装的 Codex Tools 桌面应用；npm 包负责安装命令行入口和原生 CLI，不负责安装 `.app` 或 `.exe` 桌面包。
-
-### Desktop App
-
-桌面应用从 GitHub Releases 下载：
-
-- [Latest Release](https://github.com/170-carry/codex-tools/releases/latest)
-- macOS Apple Silicon / Intel
-- Windows x64
-
-安装桌面应用后，可以直接在 GUI 内完成账号导入、用量刷新、切换、API 反代和 cloudflared 配置。
 
 ## Quick Start
 
@@ -261,7 +269,7 @@ npm run build
 
 ## Release
 
-本仓库使用 GitHub Actions 自动发布桌面安装包和 npm CLI 包。
+本仓库的 Windows 安装包见 [Releases](https://github.com/barry951159-cloud/codextools/releases)。以下是原项目的 [GitHub Actions 发布流程](.github/workflows/release.yml)，其中的 npm 包名属于上游。
 
 触发发布：
 
@@ -329,7 +337,7 @@ docs/                    Extra documentation
 .github/workflows/       Release workflows
 ```
 
-## Star History
+## 原项目 Star History
 
 <a href="https://star-history.dera.page/#170-carry/codex-tools&type=date&legend=top-left">
  <picture>
